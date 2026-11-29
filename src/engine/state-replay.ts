@@ -429,10 +429,12 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
           updatedTurn: state.turn,
         };
       }
-      pushAudit(state, {
-        summary: `心态维度 ${tx.actorId}.${normalized.axis}: ${state.cfsmStates[tx.actorId]![normalized.axis]!.state}（${normalized.states.join("→")}）`,
-        source: "user",
-      });
+      if (state.turn > 0) {
+        pushAudit(state, {
+          summary: `心态维度 ${tx.actorId}.${normalized.axis}: ${state.cfsmStates[tx.actorId]![normalized.axis]!.state}（${normalized.states.join("→")}）`,
+          source: "user",
+        });
+      }
       break;
     }
     case "cfsm_delete": {
