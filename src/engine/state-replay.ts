@@ -420,7 +420,8 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
       if (!state.cfsmDefs[tx.actorId]) state.cfsmDefs[tx.actorId] = {};
       state.cfsmDefs[tx.actorId]![normalized.axis] = normalized;
       if (!state.cfsmStates[tx.actorId]) state.cfsmStates[tx.actorId] = {};
-      if (!state.cfsmStates[tx.actorId]![normalized.axis]) {
+      const existingRec = state.cfsmStates[tx.actorId]![normalized.axis];
+      if (!existingRec || (normalized.states.length > 0 && !normalized.states.includes(existingRec.state))) {
         state.cfsmStates[tx.actorId]![normalized.axis] = {
           actorId: tx.actorId,
           axis: normalized.axis,
@@ -428,6 +429,15 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
           updatedTurn: state.turn,
         };
       }
+      pushAudit(state, {
+        summary: `心态维度 ${tx.actorId}.${normalized.axis}: ${state.cfsmStates[tx.actorId]![normalized.axis]!.state}（${normalized.states.join("→")}）`,
+        source: "user",
+      });
+      break;
+    }
+    case "cfsm_delete": {
+      if (state.cfsmDefs[tx.actorId]) delete state.cfsmDefs[tx.actorId]![tx.axis];
+      if (state.cfsmStates[tx.actorId]) delete state.cfsmStates[tx.actorId]![tx.axis];
       break;
     }
 
@@ -524,8 +534,15 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
       const appliedDelta = nextVal - prevVal;
       if (nextVal <= 0) {
         delete state.inventory[tx.actorId]![tx.item];
+        if (state.inventoryNotes?.[tx.actorId]) delete state.inventoryNotes[tx.actorId]![tx.item];
       } else {
         state.inventory[tx.actorId]![tx.item] = nextVal;
+        const cleanNote = (tx.note ?? "").trim();
+        if (cleanNote && !["panel", "undo", "system", "sidecar", "inline_delta", "tool"].includes(cleanNote.toLowerCase())) {
+          if (!state.inventoryNotes) state.inventoryNotes = {};
+          if (!state.inventoryNotes[tx.actorId]) state.inventoryNotes[tx.actorId] = {};
+          state.inventoryNotes[tx.actorId]![tx.item] = cleanNote;
+        }
       }
       const src = inferSourceFromReason(tx.note);
       if (src !== "system" && !isUndoTx(tx) && appliedDelta !== 0) {

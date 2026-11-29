@@ -15,6 +15,7 @@ import type {
   RpTxEntry,
   SessionRpState,
 } from "../types.js";
+import type { EntityRegistry } from "../memory/entity-registry.js";
 
 export function normalizePlaceName(raw: string): string {
   return raw.replace(/[（(][^）)]*[）)]/g, "").trim();
@@ -45,19 +46,48 @@ export function formatLocalTopology(state: SessionRpState): string | null {
   return neighbors.slice(0, 6).join(", ");
 }
 
-/** Select active NPC promises that are due or belong to a currently present NPC after >=3 turns. */
-export function selectDueCommitments(state: SessionRpState): NpcCommitment[] {
-  const presentLow = new Set(state.presentNpcs.map((n) => n.toLowerCase()));
+/**
+ * Select active commitments that should be visible to the AI right now:
+ *  - Due/overdue (`dueTurn <= state.turn`)
+ *  - Freshly created (`state.turn - createdTurn <= 1`) so manual panel commitments work immediately
+ *  - Involves any present NPC (alias-aware) or the player/persona
+ *  - Mentioned orally in `recentText` (actor, target, or promise keywords)
+ */
+export function selectDueCommitments(
+  state: SessionRpState,
+  recentText = "",
+  registry?: EntityRegistry,
+): NpcCommitment[] {
+  const norm = (n: string) => (registry ? registry.resolveCanonical(n).toLowerCase() : n.trim().toLowerCase());
+  const presentSet = new Set(state.presentNpcs.map(norm));
+  const personaLow = norm(state.currentPersona?.name ?? "");
+  const recentLow = recentText.toLowerCase();
   const out: NpcCommitment[] = [];
+
   for (const c of state.commitments.values()) {
     if (c.status !== "active") continue;
+    const actorNorm = norm(c.actor);
+    const targetNorm = norm(c.target);
     const overdue = c.dueTurn !== undefined && state.turn >= c.dueTurn;
-    const presentReminder = presentLow.has(c.actor.toLowerCase()) && state.turn - c.createdTurn >= 3;
-    if (overdue || presentReminder) {
+    const freshlyCreated = state.turn - c.createdTurn <= 1;
+    const involvesPresentOrPlayer =
+      presentSet.has(actorNorm) ||
+      presentSet.has(targetNorm) ||
+      actorNorm === "player" ||
+      (Boolean(personaLow) && actorNorm === personaLow);
+    const mentioned =
+      Boolean(recentLow) &&
+      ((c.actor.length >= 2 && recentLow.includes(c.actor.toLowerCase())) ||
+        (c.target.length >= 2 && recentLow.includes(c.target.toLowerCase())) ||
+        (c.promise.match(/[\u4e00-\u9fff]{2,4}|[a-zA-Z]{4,}/g) ?? []).some((kw) =>
+          recentLow.includes(kw.toLowerCase()),
+        ));
+
+    if (overdue || freshlyCreated || involvesPresentOrPlayer || mentioned) {
       out.push(c);
     }
   }
-  return out.slice(0, 3);
+  return out.slice(0, 6);
 }
 
 /**

@@ -929,6 +929,7 @@ export type RpTxEntry =
   | { kind: "scene_objective_set"; objective: string }
   | { kind: "flag_set"; flag: string; value: boolean }
   | { kind: "cfsm_define"; actorId: string; def: CfsmAxisDef }
+  | { kind: "cfsm_delete"; actorId: string; axis: string }
   | { kind: "cfsm_transition"; actorId: string; axis: string; from: string; to: string; reason: string; turn: number }
   | {
       kind: "stat_patch";
@@ -1050,6 +1051,7 @@ export interface SessionRpState {
   stats: Record<string, Record<string, number | string | boolean>>;
   statBounds: Record<string, Record<string, { min?: number; max?: number }>>;
   inventory: Record<string, Record<string, number>>;
+  inventoryNotes?: Record<string, Record<string, string>>;
   cfsmDefs: Record<string, Record<string, CfsmAxisDef>>;
   cfsmStates: Record<string, Record<string, CfsmStateRecord>>;
   clocks: Record<string, ProgressClock>;

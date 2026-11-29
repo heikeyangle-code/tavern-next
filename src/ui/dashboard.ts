@@ -469,32 +469,78 @@ async function openActorProfile(rt: DashboardRuntime, ctx: PiExtensionContext, a
     if (pick.startsWith("💭")) {
       const opts = [
         "+ 新增心态/关系维度",
-        ...cfsmEntries.map(([axis, st]) => `${axis}：${st.state}`),
+        ...cfsmEntries.map(([axis, st]) => {
+          const def = s.cfsmDefs[actor]?.[axis];
+          const ladder = def && def.states.length >= 2 ? ` (${def.states.join("→")})` : "";
+          return `${axis}：${st.state}${ladder}`;
+        }),
         "← 返回",
       ];
-      const sub = await ctx.ui.select(`${actor} 的心态阶段`, opts);
+      const sub = await ctx.ui.select(`${actor} 的心态与关系阶段`, opts);
       if (!sub || sub.startsWith("←")) continue;
       if (sub.startsWith("+")) {
-        const axis = (await ctx.ui.input("维度名称（如：信任、警觉、好感）", "信任"))?.trim();
-        if (!axis) continue;
-        const statesRaw = await ctx.ui.input("阶段顺序（逗号分隔）", "戒备, 试探, 信任, 亲近");
+        const axisRaw = await ctx.ui.input("维度名称（如：信任、警觉、好感；留空默认「信任」）", "信任");
+        if (axisRaw === undefined) continue;
+        const axis = axisRaw.trim() || "信任";
+        const statesRaw = await ctx.ui.input(
+          "阶段顺序（空格/逗号/顿号/箭头均可；可只填 1 个当前状态；留空用默认 4 阶）",
+          "戒备, 试探, 信任, 亲近",
+        );
         if (statesRaw === undefined) continue;
-        const statesList = statesRaw.split(/[,，→]/).map((x) => x.trim()).filter(Boolean);
-        if (statesList.length >= 2) {
-          rt.commitTx({ kind: "cfsm_define", actorId: actor, def: { axis, states: statesList, initial: statesList[0]! } });
+        const rawTrim = statesRaw.trim();
+        const statesList = rawTrim
+          ? rawTrim.split(/(?:->|→|—|[,，、；;\/|\s]+)/).map((x) => x.trim()).filter(Boolean)
+          : ["戒备", "试探", "信任", "亲近"];
+        if (statesList.length >= 1) {
+          rt.commitTx({
+            kind: "cfsm_define",
+            actorId: actor,
+            def: { axis, states: statesList, initial: statesList[0]! },
+          });
           rt.refreshHud(ctx);
+          ctx.ui.notify(`✅ 已保存 ${actor}·${axis}：${statesList[0]}（${statesList.join(" → ")}）`, "info");
         }
       } else {
         const pair = cfsmEntries[opts.indexOf(sub) - 1];
         if (!pair) continue;
         const [axis, st] = pair;
         const def = s.cfsmDefs[actor]?.[axis];
-        const nextVal = def?.states.length
-          ? await ctx.ui.select(`切换 ${actor} · ${axis}（当前：${st.state}）`, [...def.states, "← 返回"])
-          : (await ctx.ui.input(`设置 ${actor} · ${axis}`, st.state))?.trim();
-        if (nextVal && !nextVal.startsWith("←") && nextVal !== st.state) {
-          rt.commitTx({ kind: "cfsm_transition", actorId: actor, axis, from: st.state, to: nextVal, reason: "panel_manual", turn: s.turn });
+        const act = await ctx.ui.select(`${actor} · ${axis}（当前：${st.state}）`, [
+          "🔄 切换当前阶段",
+          "✏️ 修改阶段列表",
+          "🗑 删除此维度",
+          "← 返回",
+        ]);
+        if (!act || act.startsWith("←")) continue;
+        if (act.startsWith("🗑")) {
+          rt.commitTx({ kind: "cfsm_delete", actorId: actor, axis });
           rt.refreshHud(ctx);
+          ctx.ui.notify(`已删除 ${actor}·${axis} 维度。`, "info");
+        } else if (act.startsWith("✏️")) {
+          const nextRaw = await ctx.ui.input(
+            "输入新的阶段顺序（空格/逗号/顿号/箭头分隔）",
+            def?.states.join(", ") ?? st.state,
+          );
+          if (nextRaw === undefined || !nextRaw.trim()) continue;
+          const nextList = nextRaw.trim().split(/(?:->|→|—|[,，、；;\/|\s]+)/).map((x) => x.trim()).filter(Boolean);
+          if (nextList.length >= 1) {
+            rt.commitTx({ kind: "cfsm_define", actorId: actor, def: { axis, states: nextList, initial: nextList[0]! } });
+            rt.refreshHud(ctx);
+            ctx.ui.notify(`✅ 已更新 ${actor}·${axis} 阶段：${nextList.join(" → ")}`, "info");
+          }
+        } else {
+          const nextVal = def && def.states.length >= 2
+            ? await ctx.ui.select(`切换 ${actor} · ${axis}（当前：${st.state}）`, [...def.states, "✏️ 手动输入新状态", "← 返回"])
+            : (await ctx.ui.input(`设置 ${actor} · ${axis} 当前状态`, st.state))?.trim();
+          let resolved = nextVal;
+          if (resolved?.startsWith("✏️")) {
+            resolved = (await ctx.ui.input(`输入 ${actor} · ${axis} 新状态`, st.state))?.trim();
+          }
+          if (resolved && !resolved.startsWith("←") && resolved !== st.state) {
+            rt.commitTx({ kind: "cfsm_transition", actorId: actor, axis, from: st.state, to: resolved, reason: "panel_manual", turn: s.turn });
+            rt.refreshHud(ctx);
+            ctx.ui.notify(`✅ ${actor}·${axis} 已切换为「${resolved}」`, "info");
+          }
         }
       }
     } else if (pick.startsWith("📊")) {
@@ -816,7 +862,7 @@ async function openCommitmentsManager(rt: DashboardRuntime, ctx: PiExtensionCont
       if (!target) continue;
       const promise = (await ctx.ui.input("承诺内容", ""))?.trim();
       if (!promise) continue;
-      const dueRaw = await ctx.ui.input("到期回合号（可选，如 25，留空不限）", "");
+      const dueRaw = await ctx.ui.input("到期回合号（可选；留空则在场或口头提及即立刻生效）", "");
       if (dueRaw === undefined) continue;
       const dueTurn = /^\d+$/.test(dueRaw.trim()) ? Number(dueRaw.trim()) : undefined;
       rt.commitTx({
@@ -1044,8 +1090,9 @@ export async function openInventoryManager(
       if (filterActor && actor !== filterActor) continue;
       const actorLabel = actor === "player" ? "主角" : actor;
       for (const [item, qty] of Object.entries(rec)) {
+        const noteTag = s.inventoryNotes?.[actor]?.[item] ? ` · ${clipChars(s.inventoryNotes[actor]![item]!, 16)}` : "";
         existing.push({
-          label: filterActor ? `${item} ×${qty}` : `${actorLabel} · ${item} ×${qty}`,
+          label: filterActor ? `${item} ×${qty}${noteTag}` : `${actorLabel} · ${item} ×${qty}${noteTag}`,
           actor,
           item,
           qty,
@@ -1068,7 +1115,10 @@ export async function openInventoryManager(
       if (deltaRaw === undefined) continue;
       const delta = Number(deltaRaw.trim());
       if (!Number.isFinite(delta) || delta === 0) continue;
-      rt.commitTx({ kind: "inventory_patch", actorId: actor, item, delta, note: "panel" });
+      const itemNoteRaw = await ctx.ui.input("物品用途或特征备注（可选，留空跳过）", "");
+      if (itemNoteRaw === undefined) continue;
+      const itemNote = itemNoteRaw.trim();
+      rt.commitTx({ kind: "inventory_patch", actorId: actor, item, delta, note: itemNote || "panel" });
       rt.refreshHud(ctx);
       ctx.ui.notify(`物品已更新：${actor} · ${item} (${delta > 0 ? `+${delta}` : delta})`, "info");
     } else {

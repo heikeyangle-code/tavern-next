@@ -283,3 +283,42 @@ test("v7-4: Close all remaining gaps — agenda, storylet_add, temporal calendar
   assert.equal(applyPromptRegexRules("测试[DEBUG]正文", card.promptRegexRules, 1), "测试正文");
   assert.equal(applyPromptRegexRules("世界书[DEBUG]条目", card.promptRegexRules, 5), "世界书条目");
 });
+
+test("v7-5: Character directives (CFSM ladder + single-state + delete), item affordance notes & instant commitments (no 3-turn lock)", () => {
+  const card = compileCharacterCard(
+    { spec: "chara_card_v3", spec_version: "3.0", data: { name: "柳春娘", description: "运河游医" } },
+    "v3",
+  );
+  const state = createInitialRpState();
+  state.active = true;
+  state.turn = 21;
+  state.presentNpcs = ["柳春娘"];
+  state.currentPersona = { id: "p1", name: "林客", description: "" };
+
+  // CFSM define (single-state & ladder) + delete
+  applyRpTx(state, { kind: "cfsm_define", actorId: "柳春娘", def: { axis: "信任", states: ["戒备", "试探", "信任", "亲近"], initial: "戒备" } });
+  applyRpTx(state, { kind: "cfsm_define", actorId: "柳春娘", def: { axis: "临时情绪", states: ["焦虑"], initial: "焦虑" } });
+  assert.equal(state.cfsmStates["柳春娘"]?.["临时情绪"]?.state, "焦虑");
+  applyRpTx(state, { kind: "cfsm_delete", actorId: "柳春娘", axis: "临时情绪" });
+  assert.equal(state.cfsmStates["柳春娘"]?.["临时情绪"], undefined);
+
+  // Item with affordance note
+  applyRpTx(state, { kind: "inventory_patch", actorId: "player", item: "旧铜钥匙", delta: 1, note: "能打开德州旧闸底部的青石暗格" });
+
+  // Newly created commitment on Turn 21 with no dueTurn — MUST trigger immediately on Turn 21!
+  applyRpTx(state, {
+    kind: "commitment_upsert",
+    commitment: { id: "cmt_now", actor: "player", target: "柳春娘", promise: "三日内找回失落的盐引账本", createdTurn: 21, status: "active" },
+  });
+
+  const z3 = buildZone3TransientTailWithStats({
+    card,
+    state,
+    recalledLore: [],
+    recentText: "我提起之前答应过要找回盐引账本的事。",
+  });
+  assert.ok(z3.text.includes("<rp_character_directives>"), "must emit high-salience <rp_character_directives>");
+  assert.ok(z3.text.includes("[戒备] → 试探 → 信任 → 亲近"), "CFSM full ladder with current state bracketed");
+  assert.ok(z3.text.includes("旧铜钥匙×1（能打开德州旧闸底部的青石暗格）"), "item affordance note rendered");
+  assert.ok(z3.text.includes("三日内找回失落的盐引账本"), "fresh/oral commitment must trigger immediately without 3-turn lock");
+});

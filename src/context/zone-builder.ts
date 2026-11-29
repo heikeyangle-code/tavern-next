@@ -557,7 +557,7 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
       `<rp_recent_changes>\nRecent state changes (write this turn respecting these latest values):\n${recentAudit
         .map((a) => `- [T${a.turn}] ${a.summary}`)
         .join("\n")}\n</rp_recent_changes>`,
-      3,
+      1,
     );
   }
 
@@ -634,8 +634,9 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
       dramaBeats.push(`[CLOCK FULL id="${clk.clockId}"] "${clk.label}" (${clk.value}/${clk.max}) has reached fruition — depict its consequence!`);
     }
   }
+  const recentLowForAg = (recentText ?? "").toLowerCase();
   for (const ag of Object.values(state.npcAgendas)) {
-    if (ag.etaTurns === 0) {
+    if (ag.etaTurns === 0 || (ag.actorId.length >= 2 && recentLowForAg.includes(ag.actorId.toLowerCase()))) {
       dramaBeats.push(`[OFF-SCREEN AGENDA MATURED] ${ag.actorId} has completed "${ag.goal}" (${ag.currentActivity}) — let the ripple surface in-scene!`);
     }
   }
@@ -659,7 +660,7 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
       dramaBeats.push(`[DEEP BOND] ${pb.actorA} ↔ ${pb.actorB} (${pb.stance}, tension +${pb.tension}) strongly influences their loyalties.`);
     }
   }
-  for (const prom of selectDueCommitments(state)) {
+  for (const prom of selectDueCommitments(state, recentText, registry)) {
     dramaBeats.push(
       `[COMMITMENT DUE id="${prom.id}"] ${prom.actor} promised ${prom.target}: "${prom.promise}"${prom.dueLabel ? ` (${prom.dueLabel})` : ""} — honor, negotiate, or conspicuously break it (mark \`promise_done:\` / \`promise_broken:\` in [[RP_DELTA]]).`,
     );
@@ -866,7 +867,54 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
     }
     pushSection(
       `<rp_living_world>\nBackground world continuity (off-screen agendas are narrator-only; never let ignorant present NPCs know them until revealed):\n${lwLines.join("\n")}\n</rp_living_world>`,
-      3,
+      2,
+    );
+  }
+
+
+  // 3d-2. High-Salience Character Directives (Behavioral Anchors: CFSM Stage Ladders + Item Affordances)
+  const charDirLines: string[] = [];
+  for (const [actor, axes] of Object.entries(state.cfsmStates)) {
+    const actorLow = actor.toLowerCase();
+    const isRelevant =
+      state.presentNpcs.length === 0 ||
+      presentLowerSet.has(actorLow) ||
+      actorLow === charName.toLowerCase() ||
+      (recentText && recentText.toLowerCase().includes(actorLow));
+    if (!isRelevant) continue;
+    for (const [axis, rec] of Object.entries(axes)) {
+      const def = state.cfsmDefs[actor]?.[axis];
+      const ladder =
+        def && def.states.length >= 2
+          ? def.states.map((st) => (st === rec.state ? `[${st}]` : st)).join(" → ")
+          : `[${rec.state}]`;
+      charDirLines.push(`- ${actor} · ${axis}阶段：${ladder}（请严格按当前括号内阶段态度演绎，循序渐进，不越级突变）`);
+    }
+  }
+  for (const [actor, invMap] of Object.entries(state.inventory)) {
+    const actorLow = actor.toLowerCase();
+    const isRelevant =
+      actorLow === "player" ||
+      actorLow === state.currentPersona.name.toLowerCase() ||
+      presentLowerSet.has(actorLow) ||
+      actorLow === charName.toLowerCase();
+    if (!isRelevant) continue;
+    const items = Object.entries(invMap)
+      .filter(([, qty]) => qty > 0)
+      .slice(0, 8)
+      .map(([item, qty]) => {
+        const note = state.inventoryNotes?.[actor]?.[item];
+        return `${item}×${qty}${note ? `（${note}）` : ""}`;
+      });
+    if (items.length > 0) {
+      const label = actorLow === "player" ? `玩家(${state.currentPersona.name})` : actor;
+      charDirLines.push(`- ${label} 随身持有：${items.join("、")}`);
+    }
+  }
+  if (charDirLines.length > 0) {
+    pushSection(
+      `<rp_character_directives>\nActive character stances & item affordances (honor these organically in prose):\n${charDirLines.slice(0, 12).join("\n")}\n</rp_character_directives>`,
+      1,
     );
   }
 
