@@ -1040,8 +1040,20 @@ export async function actionIdeas(rt: RpRuntimeHandle, ctx: PiExtensionContext):
           const idx = opts.indexOf(pick);
           const chosen = choices[idx];
           if (chosen?.text) {
-            ctx.ui.setEditorText(chosen.text.trim());
-            ctx.ui.notify("✍️ 已填入输入框，可直接微调后发送。", "info");
+            const textToUse = chosen.text.trim();
+            const sendPick = await ctx.ui.select(`💡 ${previewText(textToUse, 42)}`, [
+              "🚀 直接发送这条行动",
+              "✍️ 先填入输入框微调",
+              "✕ 取消",
+            ]);
+            if (!sendPick || sendPick.startsWith("✕")) return;
+            if (sendPick.startsWith("🚀") && typeof rt.pi.sendUserMessage === "function") {
+              const busy = ctx.isIdle?.() === false;
+              rt.pi.sendUserMessage(textToUse, busy ? { deliverAs: "followUp" } : undefined);
+            } else {
+              ctx.ui.setEditorText(textToUse);
+              ctx.ui.notify("✍️ 已填入输入框，可直接微调后发送。", "info");
+            }
           }
           return;
         }
@@ -1615,21 +1627,36 @@ export async function actionManualRoll(rt: RpRuntimeHandle, ctx: PiExtensionCont
       rt.refreshHud(ctx);
     }
 
-    let sendToAi = false;
+    let sendMode: "none" | "strict" | "fail_forward" = "none";
     if (curState.active && !trimmed) {
+      const isFailureOrClose = res.success === false || (dc !== undefined && res.total < dc);
+      const rollOpts = isFailureOrClose
+        ? [
+            "🔥 向前失败 / 代价成功（推进剧情，但付出代价或触发新变故）",
+            "🚀 严格按失败结果发给 AI 续写",
+            "👀 仅记录点数，不触发 AI 回复",
+          ]
+        : [
+            "🚀 将本次检定结果发给 AI 续写剧情（推荐）",
+            "👀 仅记录点数，不触发 AI 回复",
+          ];
       const follow = await ctx.ui.select(
         `🎲 ${res.expression} → ${res.total}${outcomeText ? ` · ${outcomeText}` : ""}`,
-        [
-          "🚀 将本次检定结果发给 AI 续写剧情（推荐）",
-          "👀 仅记录点数，不触发 AI 回复",
-        ],
+        rollOpts,
       );
-      sendToAi = Boolean(follow && follow.startsWith("🚀"));
+      if (follow?.startsWith("🔥")) sendMode = "fail_forward";
+      else if (follow?.startsWith("🚀")) sendMode = "strict";
     }
 
-    if (sendToAi) {
+    if (sendMode !== "none") {
       const busy = ctx.isIdle?.() === false;
-      const rollPrompt = `[玩家掷骰检定] 公式：${res.expression}${reason ? `（事由：${reason}）` : ""}，结果：${res.total}${dc !== undefined ? ` / DC ${dc}` : ""}${outcomeText ? ` → ${outcomeText}` : ""}。请严格依据此判定结果继续演绎剧情。`;
+      const pacingDirective =
+        sendMode === "fail_forward"
+          ? "采用「向前失败 / 代价成功（Fail Forward）」原则：绝不让剧情原地卡死或无事发生，请让主角勉强达成目标但付出沉重代价（受伤/暴露/欠人情/触发警报），或失败的同时引爆新的戏剧变故推动剧情前进。"
+          : res.success === false
+            ? "请严格依据失败结果继续演绎，但不要让剧情原地停滞，需顺势带出新的阻力或转折。"
+            : "请严格依据此判定结果继续演绎剧情。";
+      const rollPrompt = `[玩家掷骰检定] 公式：${res.expression}${reason ? `（事由：${reason}）` : ""}，结果：${res.total}${dc !== undefined ? ` / DC ${dc}` : ""}${outcomeText ? ` → ${outcomeText}` : ""}。${pacingDirective}`;
       rt.pi.sendMessage(
         {
           customType: "rp:event",
@@ -2695,6 +2722,32 @@ export async function actionRecap(rt: RpRuntimeHandle, ctx: PiExtensionContext):
     },
     { triggerTurn: false },
   );
+
+  const savePick = await ctx.ui.select("📜 前情提要已生成", [
+    "📚 存为一条记忆书章节（长程自动召回）",
+    "✕ 仅查看，不存档",
+  ]);
+  if (savePick?.startsWith("📚")) {
+    const titleInput = (await ctx.ui.input("记忆书章节标题", `前情提要 · T${state.turn}`))?.trim();
+    if (titleInput) {
+      const id = `mb_recap_${Date.now().toString(36)}`;
+      rt.commitTx({
+        kind: "memory_book_upsert",
+        entry: {
+          id,
+          title: titleInput,
+          summary: lines.join(" | ").slice(0, 480),
+          entities: [...state.presentNpcs.slice(0, 6)],
+          keywords: [state.location, state.era, ...state.presentNpcs].filter(Boolean).slice(0, 8),
+          turnRange: [Math.max(0, state.turn - 10), state.turn],
+          enabled: true,
+          createdTurn: state.turn,
+        },
+      });
+      rt.refreshHud(ctx);
+      ctx.ui.notify(`📚 已将前情提要存入记忆书：「${titleInput}」。`, "info");
+    }
+  }
 }
 
 /** Helper: extract recent visible dialogue transcript lines from the current branch. */
@@ -2889,7 +2942,7 @@ export async function actionSidePrompt(rt: RpRuntimeHandle, ctx: PiExtensionCont
 
   const uiMap =
     `Extension UI map (if the user asks how to manage or edit anything): ` +
-    `世界面板(/rp panel) has 5 sections + 11快捷胶囊(顶栏快捷操作): ` +
+    `世界面板(/rp panel) has 5 sections + 14快捷胶囊(顶栏快捷操作，含行动建议/掷骰推演/记忆设定/世界面板/换卡书签): ` +
     `1.任务与剧情(当前目标/地点/时间/路线/时钟/剧情卡Storylets/因果回响/势力声望与热度/遭遇战/幕间推演/镜头聚焦/幕后插叙), ` +
     `2.人物与背包(玩家马甲中心含伪装与技能/在场与共演人物档案:心态CFSM/数值/物理外貌站位/口癖底线/背包/日程/契约承诺/关系网), ` +
     `3.记忆与设定(世界书/卡体知识库/记忆书章节/双时态事实与盲区/信念/伏笔/上下文置顶与静音/前情提要/隐藏恢复楼层/导出小说至rp-exports), ` +
@@ -2942,6 +2995,62 @@ export async function actionSidePrompt(rt: RpRuntimeHandle, ctx: PiExtensionCont
   } else {
     const lines = answer.split(/\r?\n/).filter((l) => l.trim()).slice(0, 24);
     await ctx.ui.select(`💭 场外回答：${question.slice(0, 32)}`, [...lines, "✕ 关闭"]);
+  }
+
+  // Optional 1-tap promotion loop (strictly cancel-safe; default keeps zero pollution)
+  const promo = await ctx.ui.select("💭 要把刚才的场外灵感写入本局吗？（默认零污染）", [
+    "✕ 仅查看，不写入（保持零污染）",
+    "🎬 转为导演指令（下 3 轮引导剧情）",
+    "📌 临时置顶进工作上下文（下 3 轮牢记）",
+    "🔒 记为一条世界事实 / 秘密",
+  ]);
+  if (!promo || promo.startsWith("✕")) return;
+  const defaultSnippet = answer.replace(/\s+/g, " ").trim().slice(0, 160);
+  if (promo.startsWith("🎬")) {
+    const noteText = (await ctx.ui.input("确认导演指令内容（将生效 3 轮）", defaultSnippet))?.trim();
+    if (noteText) {
+      rt.commitTx({
+        kind: "note_set",
+        note: {
+          id: `note_ooc_${Date.now().toString(36)}`,
+          text: noteText,
+          remainingTurns: 3,
+        },
+      });
+      ctx.ui.notify("🎬 已转为导演指令（生效 3 轮）。", "info");
+    }
+  } else if (promo.startsWith("📌")) {
+    const pinText = (await ctx.ui.input("确认置顶进工作上下文的内容（生效 3 轮）", defaultSnippet))?.trim();
+    if (pinText) {
+      rt.commitTx({
+        kind: "working_context_pin",
+        pin: {
+          id: `pin_ooc_${Date.now().toString(36)}`,
+          title: `场外设定 · ${question.slice(0, 14)}`,
+          text: pinText,
+          source: "custom",
+          remainingTurns: 3,
+        },
+      });
+      ctx.ui.notify("📌 已置顶进工作上下文（生效 3 轮）。", "info");
+    }
+  } else if (promo.startsWith("🔒")) {
+    const factText = (await ctx.ui.input("确认要记录的事实或秘密", defaultSnippet))?.trim();
+    if (factText) {
+      rt.commitTx({
+        kind: "fact_add",
+        fact: {
+          id: `fact_ooc_${Date.now().toString(36)}`,
+          statement: factText,
+          entities: [...rt.getState().presentNpcs.slice(0, 5)],
+          validFromTurn: rt.getState().turn,
+          validUntilTurn: null,
+          ingestedAtTurn: rt.getState().turn,
+          witnessIds: "public",
+        },
+      });
+      ctx.ui.notify("🔒 已写入长期事实账本。", "info");
+    }
   }
 }
 
@@ -4283,6 +4392,65 @@ export async function actionInterlude(rt: RpRuntimeHandle, ctx: PiExtensionConte
 
   if (typeof ctx.ui.editor === "function") {
     await ctx.ui.editor(`🎞 幕后插叙（仅读者可见，已对主角隔离）· ${promptTopic.slice(0, 22)}`, text);
+  }
+
+  // Dramatic Irony Canonization: optionally adopt an off-screen interlude beat into blind-spot canon
+  // (unknown to PC, but real in DirectorView & future world progression when PC investigates!)
+  const adopt = await ctx.ui.select("🎞 要把这段幕后小剧场落盘进真实世界吗？", [
+    "👀 仅作番外欣赏（保持零污染，不写入账本）",
+    "🔒 采纳为幕后真事（写入认知盲区，主角不知情，正文查到可触发）",
+    "🪝 埋成后续伏笔（正文遇到相关线索时自动浮出）",
+  ]);
+  if (!adopt || adopt.startsWith("👀")) return;
+
+  const cur = rt.getState();
+  const compactSummary = text.replace(/\s+/g, " ").trim().slice(0, 140);
+  const offscreenActors = Object.keys(cur.npcAgendas)
+    .concat(Object.keys(cur.cfsmStates))
+    .filter((a) => a && a !== "player" && !cur.presentNpcs.includes(a))
+    .slice(0, 4);
+  const defaultWitnesses = offscreenActors.length > 0 ? offscreenActors : ["幕后势力"];
+
+  if (adopt.startsWith("🔒")) {
+    const stmt = (await ctx.ui.input("确认幕后真事摘要（主角不知情，正文查到会触发）", compactSummary))?.trim();
+    if (!stmt) return;
+    const wRaw = await ctx.ui.input("谁知道这件事？（逗号分隔，勿填主角名以保持认知盲区）", defaultWitnesses.join(", "));
+    if (wRaw === undefined) return;
+    const witnesses = wRaw
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter((s) => s && s !== "player" && s !== cur.currentPersona.name);
+    const finalWitnesses = witnesses.length > 0 ? witnesses : defaultWitnesses;
+    rt.commitTx({
+      kind: "fact_add",
+      fact: {
+        id: `fact_interlude_${Date.now().toString(36)}`,
+        statement: stmt,
+        entities: finalWitnesses,
+        validFromTurn: cur.turn,
+        validUntilTurn: null,
+        ingestedAtTurn: cur.turn,
+        witnessIds: finalWitnesses,
+      },
+    });
+    rt.refreshHud(ctx);
+    ctx.ui.notify(`🔒 已落盘为幕后真事（仅 ${finalWitnesses.join("、")} 知情，主角处于认知盲区）。`, "info");
+  } else if (adopt.startsWith("🪝")) {
+    const hookText = (await ctx.ui.input("确认埋下的伏笔内容", compactSummary))?.trim();
+    if (!hookText) return;
+    rt.commitTx({
+      kind: "foresight_upsert",
+      hook: {
+        id: `hook_interlude_${Date.now().toString(36)}`,
+        summary: hookText,
+        entities: defaultWitnesses,
+        plantedTurn: cur.turn,
+        triggerHint: `玩家调查或触发「${promptTopic.slice(0, 16)}」相关线索时`,
+        status: "open",
+      },
+    });
+    rt.refreshHud(ctx);
+    ctx.ui.notify("🪝 已将幕后小剧场埋成后续伏笔，正文遇到线索会自动浮出。", "info");
   }
 }
 

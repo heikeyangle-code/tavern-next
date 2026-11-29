@@ -347,3 +347,29 @@ test("v8.4: Sleep-Time Memory Consolidator enforces deterministic freshness, rej
   assert.equal(committed[0]!.kind, "fact_invalidate");
   assert.equal(committed[1]!.kind, "foresight_upsert");
 });
+
+// ---------------------------------------------------------------------------
+// v8.5: Dramatic Irony Canonization (Interlude -> blind-spot fact)
+import { formatEpistemicProjection } from "../src/context/epistemic-projection.js";
+// ---------------------------------------------------------------------------
+test("v8.5: Dramatic Irony Canonization isolates interlude secret from PCView while keeping it visible in DirectorView", () => {
+  const st = createInitialRpState();
+  st.active = true;
+  st.turn = 20;
+  st.presentNpcs = ["老蔡"];
+  st.facts.set("fact_interlude_1", {
+    id: "fact_interlude_1",
+    statement: "码头管事深夜把密信藏进了城隍庙供桌夹层",
+    entities: ["码头管事"],
+    validFromTurn: 20,
+    validUntilTurn: null,
+    ingestedAtTurn: 20,
+    witnessIds: ["码头管事"],
+  });
+
+  const miniCard = compileCharacterCard({ spec: "chara_card_v2", data: { name: "测试卡", description: "测试" } }, "v2");
+  const pcText = formatEpistemicProjection(buildEpistemicProjection({ state: st, card: miniCard, mode: "pc", recentText: "城隍庙" }));
+  const dirText = formatEpistemicProjection(buildEpistemicProjection({ state: st, card: miniCard, mode: "director", recentText: "城隍庙" }));
+  assert.ok(!pcText.includes("密信"), "PCView must NOT leak off-screen interlude secret");
+  assert.ok(dirText.includes("密信"), "DirectorView MUST retain canonized interlude secret");
+});
