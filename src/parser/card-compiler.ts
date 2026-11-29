@@ -6,11 +6,19 @@
  *    (except surgical removal of 1.0 HTML/JS/MVU frontend shells unless `rawPassthrough: true`).
  *  - Pre-sanitization MVU variable schema salvage (scans RAW card & RAW constant lore BEFORE stripping!).
  *  - Official SillyTavern `regex_scripts` placement / markdownOnly / promptOnly / trimStrings / substituteRegex parsing.
+ *  - Lossless CCV3 export with preserved/synthesized `@@` decorators, CCV3 string `position`, and SillyTavern numeric extensions.
  *  - Full transparent `ImportAuditReport`.
  */
 
 import * as crypto from "node:crypto";
-import type { CardSpecOrigin, CompiledCard, CompiledRegexRule, ImportAuditReport } from "../types.js";
+import type {
+  CardSpecOrigin,
+  CompiledCard,
+  CompiledLoreEntry,
+  CompiledRegexRule,
+  ImportAuditReport,
+  SelectiveLogic,
+} from "../types.js";
 import { compileLoreBook, extractRawLoreEntries, isSafeRegexPattern } from "./lore-compiler.js";
 import { salvageMvuVariables } from "./mvu-salvage.js";
 import { extractPlainTextStats, inferHeuristicWorldProfile } from "./world-profile.js";
@@ -42,6 +50,49 @@ function asString(v: unknown): string {
 function asStringArray(v: unknown): string[] {
   if (!Array.isArray(v)) return [];
   return v.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+}
+
+function selectiveLogicToNumeric(logic: SelectiveLogic): 0 | 1 | 2 | 3 {
+  switch (logic) {
+    case "NOT_ALL":
+      return 1;
+    case "NOT_ANY":
+      return 2;
+    case "AND_ALL":
+      return 3;
+    case "AND_ANY":
+    default:
+      return 0;
+  }
+}
+
+function buildCcv3ExportContent(e: CompiledLoreEntry): string {
+  const baseContent = e.content ?? "";
+  if (e.rawDecorators && e.rawDecorators.length > 0) {
+    // Avoid double-prepending if content already starts with the first decorator line
+    const firstDec = e.rawDecorators[0]!;
+    if (baseContent.trimStart().startsWith(firstDec)) {
+      return baseContent;
+    }
+    return `${e.rawDecorators.join("\n")}\n${baseContent}`;
+  }
+
+  const lines: string[] = [];
+  if (e.manualRecallOnly) lines.push("@@dont_activate");
+  if (e.excludeKeys.length > 0) lines.push(`@@exclude_keys ${e.excludeKeys.join(", ")}`);
+  if (e.gate?.minTurn !== undefined && e.gate.minTurn > 0) {
+    lines.push(`@@activate_only_after ${e.gate.minTurn}`);
+  }
+  if (e.gate?.everyNTurns !== undefined && e.gate.everyNTurns > 0) {
+    lines.push(`@@activate_only_every ${e.gate.everyNTurns}`);
+  }
+  if (e.stickyPermanent) lines.push("@@keep_activate_after_match");
+  if (e.oneShot) lines.push("@@dont_activate_after_match");
+  if (e.lowBudgetPriority) lines.push("@@ignore_on_max_context");
+  if (e.reverseDepth !== undefined) lines.push(`@@reverse_depth ${e.reverseDepth}`);
+  if (e.scanDepthOverride !== undefined) lines.push(`@@scan_depth ${e.scanDepthOverride}`);
+
+  return lines.length > 0 ? `${lines.join("\n")}\n${baseContent}` : baseContent;
 }
 
 export function compileCharacterCard(
@@ -411,7 +462,7 @@ export function exportCardToCcv3Json(
           name: e.title,
           keys: e.keys,
           secondary_keys: e.secondaryKeys,
-          content: e.content,
+          content: buildCcv3ExportContent(e),
           enabled: e.enabled,
           constant: e.constant,
           selective: e.selective,
@@ -419,10 +470,12 @@ export function exportCardToCcv3Json(
           case_sensitive: e.caseSensitive,
           insertion_order: e.priority,
           priority: e.priority,
-          position: e.position,
+          position: e.position === 0 ? "before_char" : "after_char",
           extensions: {
-            selectiveLogic: e.selectiveLogic,
+            position: e.position,
+            selectiveLogic: selectiveLogicToNumeric(e.selectiveLogic),
             match_whole_words: e.matchWholeWords,
+            match_persona_description: e.matchPersonaDescription ?? false,
             prevent_recursion: e.preventRecursion ?? false,
             exclude_recursion: e.excludeRecursion ?? false,
             delay_until_recursion: e.graphSecondHopOnly,

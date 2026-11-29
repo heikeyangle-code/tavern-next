@@ -35,7 +35,7 @@ import type {
 } from "./types.js";
 import { createHash } from "node:crypto";
 import { RP_ENTRY_TYPE, applyRpTx, computeMessageFingerprint, createInitialRpState, replayBranchState } from "./engine/state-replay.js";
-import { loadCompiledCard, loadCompiledPreset, resolveCardBySlug } from "./storage/workspace-store.js";
+import { loadCompiledCard, loadCompiledPreset, loadGlobalLoreEntries, resolveCardBySlug } from "./storage/workspace-store.js";
 import { recallLoreWithGraphPpr, recallMemoryBooks } from "./memory/graph-ppr.js";
 import { buildEntityRegistry } from "./memory/entity-registry.js";
 import { recallCardKnowledge } from "./parser/card-knowledge.js";
@@ -44,6 +44,7 @@ import { type HistoryRecallCooldown, createTurnRecallScope } from "./memory/hist
 import { buildSemanticMemSceneCompaction, maybeBuildAutoSceneChapter } from "./memory/compaction.js";
 import { extractInlineDelta, parseAndValidateInlineDelta, stripInlineDelta, stripInlineDeltaStreaming } from "./engine/inline-delta.js";
 import { propagateSecretsOnScene } from "./engine/world-sim.js";
+import { evaluateCausalCascades } from "./engine/causal-bus.js";
 import { getActiveFacts } from "./memory/bitemporal.js";
 import { evaluateNarrativeHealth } from "./engine/stagnation.js";
 import { estimateTokens } from "./context/token-budget.js";
@@ -62,7 +63,7 @@ import {
   runSidecarLightSettlement,
 } from "./engine/settlement.js";
 import { applyDisplayRegexRules, applyPromptRegexRules, stripDisplayResiduals } from "./parser/sanitizer.js";
-import { prewarmEmbeddingCache } from "./memory/embedding.js";
+import { prewarmEmbeddingCache, rankWithAsyncQueryEmbedding } from "./memory/embedding.js";
 import { RP_TOOL_NAMES, registerRpTools } from "./tools/rp-tools.js";
 import { clearRpHud, renderRpHud } from "./ui/hud.js";
 import { formatThoughtBlocks, registerRpMessageRenderers } from "./ui/renderers.js";
@@ -180,6 +181,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
   let activeCard: CompiledCard | null = null;
   let extraCastCards: CompiledCard[] = [];
   let activePreset: CompiledPreset | null = null;
+  let activeCwd = "";
   let savedCodingTools: string[] | null = null;
   let rpTitleSet = false;
   let isOocTurn = false;
@@ -217,9 +219,28 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
 
   function getAllActiveLoreEntries(): CompiledLoreEntry[] {
     if (!activeCard) return [];
-    const list: CompiledLoreEntry[] = [...activeCard.loreBook.entries];
+    const list: CompiledLoreEntry[] = [];
+    // Tier 2: Persona Lorebook (travels with active persona across cards)
+    if (Array.isArray(state.currentPersona?.loreEntries)) {
+      for (const pe of state.currentPersona.loreEntries) {
+        list.push(pe.scope ? pe : { ...pe, scope: "persona" });
+      }
+    }
+    // Tier 3: Character + Co-Cast Lorebooks
+    for (const e of activeCard.loreBook.entries) {
+      list.push(e.scope ? e : { ...e, scope: "character" });
+    }
     for (const extra of extraCastCards) {
-      list.push(...extra.loreBook.entries);
+      for (const e of extra.loreBook.entries) {
+        list.push(e.scope ? e : { ...e, scope: "character" });
+      }
+    }
+    // Tier 4: Global Lorebooks (project + global library)
+    if (activeCwd) {
+      const globalEntries = loadGlobalLoreEntries(activeCwd);
+      for (const ge of globalEntries) {
+        list.push(ge.scope ? ge : { ...ge, scope: "global" });
+      }
     }
     return list;
   }
@@ -245,9 +266,17 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     pendingCompactionBookEntry = null;
   }
 
-  function commitTx(tx: RpTxEntry): void {
+  function commitTx(tx: RpTxEntry, cascadeDepth = 0): void {
+    const prevLocation = state.location;
     pi.appendEntry(RP_ENTRY_TYPE, tx);
     applyRpTx(state, tx);
+    if (cascadeDepth >= 3 || !state.active) return;
+    if (tx.kind === "bind" || tx.kind === "unbind" || tx.kind === "lore_runtime") return;
+    const reg = activeCard ? buildEntityRegistry({ card: activeCard, extraCastCards, state }) : undefined;
+    const derived = evaluateCausalCascades({ tx, prevLocation, state, ctx: { registry: reg, maxDepth: 3 } });
+    for (const childTx of derived) {
+      commitTx(childTx, cascadeDepth + 1);
+    }
   }
 
   function activateRpTools(): void {
@@ -329,6 +358,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
    * NEVER reads project-level auto-bind config: dormant sessions remain 100% pure coding sessions.
    */
   function reloadRuntime(ctx: PiExtensionContext): void {
+    if (ctx?.cwd) activeCwd = ctx.cwd;
     runtimeEpoch += 1;
     sessionUnlockedTools.clear();
     const branch = ctx.sessionManager.getBranch();
@@ -388,8 +418,17 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
 
     activateRpTools();
     const prewarmCfg = loadUiPrefs().embeddingConfig;
-    if (prewarmCfg?.enabled && activeCard.loreBook.entries.length > 0) {
-      prewarmEmbeddingCache(prewarmCfg, activeCard.loreBook.entries.slice(0, 128).map((e) => `${e.title}: ${e.content.slice(0, 1200)}`));
+    if (prewarmCfg?.enabled) {
+      const toPrewarm: string[] = [];
+      for (const e of activeCard.loreBook.entries.slice(0, 256)) {
+        toPrewarm.push(`${e.title}: ${e.content.slice(0, 1200)}`);
+      }
+      if (activeCard.knowledgeIndex?.dualTrackActive) {
+        for (const p of activeCard.knowledgeIndex.passages.slice(0, 256)) {
+          toPrewarm.push(`${p.contextualPrefix}\n${p.text.slice(0, 1200)}`);
+        }
+      }
+      if (toPrewarm.length > 0) prewarmEmbeddingCache(prewarmCfg, toPrewarm);
     }
     ctx.ui.setTitle?.(`◆ ${activeCard.identity.name} · Pi RP`);
     rpTitleSet = true;
@@ -643,7 +682,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
   });
 
   // Zone 3 Transient Tail Injection + Non-destructive floor hiding + True 3-Layer KV-Cache X-Ray
-  pi.on("context", (event) => {
+  pi.on("context", async (event) => {
     if (!state.active || !activeCard) return;
     const messages: PiMessage[] = Array.isArray(event?.messages) ? event.messages : [];
     if (messages.length === 0) return;
@@ -658,10 +697,49 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       ? state.loreTokenBudget
       : Math.max(state.loreTokenBudget, cardDefaultBudget);
     const hasMemoryBooks = state.memoryBooks.size > 0;
-    const memoryBookBudget = hasMemoryBooks ? Math.min(1200, Math.floor(totalLoreBudget * 0.25)) : 0;
+    const memoryBookBudget = hasMemoryBooks ? Math.min(1200, Math.floor(totalLoreBudget * 0.22)) : 0;
     const isDualTrackCard = Boolean(activeCard.knowledgeIndex?.dualTrackActive && !activeCard.forceFullZone1);
-    const cardKbBudget = isDualTrackCard ? Math.min(2800, Math.floor(totalLoreBudget * 0.45)) : 0;
-    const loreBudget = Math.max(400, totalLoreBudget - memoryBookBudget);
+    const cardKbBudget = isDualTrackCard ? Math.min(2800, Math.floor(totalLoreBudget * 0.42)) : 0;
+    const loreBudget = Math.max(600, totalLoreBudget - memoryBookBudget - (isDualTrackCard ? Math.floor(cardKbBudget * 0.5) : 0));
+
+    // Pi SDK async context hook: timeout-bounded (280ms) live semantic query embedding when enabled!
+    let loreSemanticScores: Map<string, number> | undefined;
+    let cardSemanticScores: Map<string, number> | undefined;
+    if (embeddingConfig?.enabled && recentText.trim()) {
+      const recentQuery = extractRecentMessagesText(messages, 2);
+      const [loreSemHits, cardSemHits] = await Promise.all([
+        allLoreEntries.length > 0
+          ? rankWithAsyncQueryEmbedding(
+              embeddingConfig,
+              recentQuery,
+              allLoreEntries.slice(0, 256).map((e) => `${e.title}: ${e.content.slice(0, 1200)}`),
+              { minSimilarity: 0.32, timeoutMs: 280 },
+            )
+          : Promise.resolve(null),
+        isDualTrackCard && activeCard.knowledgeIndex
+          ? rankWithAsyncQueryEmbedding(
+              embeddingConfig,
+              recentQuery,
+              activeCard.knowledgeIndex.passages.slice(0, 256).map((p) => `${p.contextualPrefix}\n${p.text.slice(0, 1200)}`),
+              { minSimilarity: 0.32, timeoutMs: 280 },
+            )
+          : Promise.resolve(null),
+      ]);
+      if (loreSemHits && loreSemHits.length > 0) {
+        loreSemanticScores = new Map();
+        for (const h of loreSemHits.slice(0, 16)) {
+          const entry = allLoreEntries[h.index];
+          if (entry) loreSemanticScores.set(entry.id, h.similarity);
+        }
+      }
+      if (cardSemHits && cardSemHits.length > 0 && activeCard.knowledgeIndex) {
+        cardSemanticScores = new Map();
+        for (const h of cardSemHits.slice(0, 16)) {
+          const p = activeCard.knowledgeIndex.passages[h.index];
+          if (p) cardSemanticScores.set(p.id, h.similarity);
+        }
+      }
+    }
 
     const recall = recallLoreWithGraphPpr({
       entries: allLoreEntries,
@@ -672,6 +750,8 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       tokenBudget: loreBudget,
       registry,
       embeddingConfig,
+      precomputedSemanticScores: loreSemanticScores,
+      cardKnowledgeIndex: activeCard.knowledgeIndex,
     });
 
     const cardKbRecall = isDualTrackCard
@@ -682,6 +762,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
           tokenBudget: cardKbBudget,
           maxPassages: 6,
           mutedIds: state.workingContextMutes,
+          semanticScores: cardSemanticScores,
         })
       : { passages: [], traces: [], usedTokens: 0 };
 
@@ -889,6 +970,10 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         existingCfg.topP = s.topP;
         cfgMutated = true;
       }
+      if (typeof s.topK === "number" && Number.isFinite(s.topK) && s.topK > 0) {
+        existingCfg.topK = Math.trunc(s.topK);
+        cfgMutated = true;
+      }
       if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
         existingCfg.maxOutputTokens = s.maxTokens;
         cfgMutated = true;
@@ -907,6 +992,10 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       }
       if (typeof s.topP === "number" && Number.isFinite(s.topP)) {
         next.top_p = s.topP;
+        mutated = true;
+      }
+      if (typeof s.topK === "number" && Number.isFinite(s.topK) && s.topK > 0) {
+        next.top_k = Math.trunc(s.topK);
         mutated = true;
       }
       if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
@@ -1033,12 +1122,30 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
               : "检测到模型输出残缺工具标签，已自动静默恢复生成正文…",
             "info",
           );
+          const recoveryText = isEmptyStop
+            ? "[Auto-recovery: the previous response produced no visible story prose (reasoning-only/empty stop). Output the narrative prose directly now.]"
+            : "[Auto-recovery: the previous output contained only malformed tool markup. Output the narrative prose directly now.]";
+          // Prefer official Pi SDK 1.7+ actionable turn_end boundary (context_edit + continue: true)
+          if (Array.isArray(event?.entries) && resolvedEntryId) {
+            return {
+              entries: [
+                ...event.entries,
+                { type: "context_edit", targetId: resolvedEntryId, replacement: null },
+                {
+                  type: "custom_message",
+                  customType: "rp:event",
+                  content: recoveryText,
+                  display: false,
+                  details: { kind: "leak_recovery" },
+                },
+              ],
+              continue: true,
+            };
+          }
           pi.sendMessage(
             {
               customType: "rp:event",
-              content: isEmptyStop
-                ? "[Auto-recovery: the previous response produced no visible story prose (reasoning-only/empty stop). Output the narrative prose directly now.]"
-                : "[Auto-recovery: the previous output contained only malformed tool markup. Output the narrative prose directly now.]",
+              content: recoveryText,
               display: false,
               details: { kind: "leak_recovery" },
             },
@@ -1126,9 +1233,10 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       pendingLoreRuntime,
     });
 
-    // Dynamic Rumor / Epistemic Propagation among bonded present NPCs (zero LLM cost)
+    // Dynamic Rumor / Epistemic Propagation among bonded present NPCs (alias-aware, zero LLM cost)
     if (!thisTurnOoc) {
-      propagateSecretsOnScene(state, commitTx);
+      const rumorRegistry = buildEntityRegistry({ card: activeCard, extraCastCards, state });
+      propagateSecretsOnScene(state, commitTx, rumorRegistry);
     }
 
     // Automatic Episodic -> Semantic Scene Consolidation (zero LLM cost)
@@ -1262,5 +1370,16 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
 
   pi.on("session_compact_failed", () => {
     pendingCompactionBookEntry = null;
+  });
+
+  // Official Pi SDK 1.7+ Prompt Cache Warming Control: keep large Zone 1 RP prefixes warm when worthwhile
+  pi.on("cache_warming_decision", (event) => {
+    if (!state.active || !activeCard) return;
+    if (lastZone1Tokens >= 8000 && typeof event?.warmCost === "number" && typeof event?.missCost === "number") {
+      if (event.missCost > event.warmCost * 2.5) {
+        return { action: "warm" };
+      }
+    }
+    return undefined;
   });
 }

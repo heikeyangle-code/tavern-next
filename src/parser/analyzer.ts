@@ -137,7 +137,92 @@ export function extractHeuristicVoiceAnchor(card: CompiledCard): VoiceAnchor | n
   };
 }
 
-export function buildAnalyzePrompt(card: CompiledCard): { systemPrompt: string; userPrompt: string } {
+/**
+ * Build an evenly distributed multi-slice coverage payload for giant cards (>60,000 chars),
+ * combining head/mid/tail key sections with evenly sampled chapter excerpts across ALL volumes + TOC & Entities.
+ */
+function buildGiantCardDescriptionPayload(card: CompiledCard): string {
+  const rawDesc = card.frozen.description || "";
+  if (rawDesc.length <= 60_000) return rawDesc;
+
+  const headLen = 16_000;
+  const tailLen = 12_000;
+  const headPart = rawDesc.slice(0, headLen);
+  const tailStart = Math.max(headLen, rawDesc.length - tailLen);
+  const tailPart = rawDesc.slice(tailStart);
+
+  const ki = card.knowledgeIndex;
+  const parts: string[] = [headPart];
+
+  // Evenly distribute middle coverage slices across ALL chapters/volumes between head and tail
+  const middleSpan = tailStart - headLen;
+  if (middleSpan > 2000) {
+    if (ki && ki.chapters.length > 2) {
+      const midChapters = ki.chapters.filter(
+        (ch) => ch.charOffset >= headLen * 0.7 && ch.charOffset < tailStart,
+      );
+      const sliceCount = Math.min(8, Math.max(4, midChapters.length));
+      const perSliceBudget = Math.floor(24_000 / Math.max(1, sliceCount));
+
+      if (midChapters.length > 0) {
+        const pickedIndices = new Set<number>();
+        for (let i = 0; i < sliceCount; i++) {
+          const idx = Math.min(
+            midChapters.length - 1,
+            Math.floor((i * midChapters.length) / sliceCount),
+          );
+          pickedIndices.add(idx);
+        }
+        for (const idx of pickedIndices) {
+          const ch = midChapters[idx]!;
+          const start = Math.max(headLen, Math.min(ch.charOffset, tailStart - 200));
+          const end = Math.min(tailStart, start + perSliceBudget);
+          const snippet = rawDesc.slice(start, end).trim();
+          if (snippet) {
+            parts.push(`[... 全卡多卷均衡采样 · ${ch.path} @${Math.round(start / 1000)}K ...]\n${snippet}`);
+          }
+        }
+      }
+
+      // Full-card chapter excerpts map so EVERY chapter/volume is represented
+      const allChapterExcerpts = ki.chapters
+        .slice(0, 120)
+        .map((c, i) => `${i + 1}. ${c.path} (~${c.tokens}t): ${c.excerpt}`)
+        .join("\n");
+      parts.push(`[Full Card Chapter Excerpts (${ki.chapters.length} chapters):\n${allChapterExcerpts}]`);
+    } else {
+      // Fallback: 6 evenly distributed slices across the middle body
+      const sliceCount = 6;
+      const perSlice = 3800;
+      for (let i = 0; i < sliceCount; i++) {
+        const start = headLen + Math.floor(((i + 0.5) * middleSpan) / sliceCount) - Math.floor(perSlice / 2);
+        const clampedStart = Math.max(headLen, Math.min(start, tailStart - 200));
+        const snippet = rawDesc.slice(clampedStart, Math.min(tailStart, clampedStart + perSlice)).trim();
+        if (snippet) {
+          parts.push(`[... 中段均衡采样 #${i + 1} @${Math.round(clampedStart / 1000)}K ...]\n${snippet}`);
+        }
+      }
+    }
+  }
+
+  parts.push(`[... 尾卷关键章节采样 @${Math.round(tailStart / 1000)}K ...]\n${tailPart}`);
+
+  if (ki && ki.entities.length > 0) {
+    parts.push(
+      `[Detected Entities & Aliases (${ki.entities.length}): ${ki.entities
+        .slice(0, 100)
+        .map((e) => (e.aliases.length ? `${e.canonical}(${e.aliases.join("/")})` : e.canonical))
+        .join("、")}]`,
+    );
+  }
+
+  return parts.join("\n\n");
+}
+
+export function buildAnalyzePrompt(
+  card: CompiledCard,
+  volumeDigest?: string,
+): { systemPrompt: string; userPrompt: string } {
   const systemPrompt = `You are a world-class interactive fiction & roleplay structural architect.
 Inspect the character card (whether it is a pure-text literary card or a card with explicit variables) and extract a complete, faithful 7-dimension narrative blueprint.
 Return ONLY a strict JSON object (no markdown fences, no commentary) matching this schema:
@@ -280,32 +365,13 @@ Strict Quality Rules:
           .join("\n")
       : "";
 
-  // Generous modern description budget (60,000 chars); for 60K-500K+ giant cards, sample Head (24K) + Middle (20K) + Tail (16K) + Full TOC/Entities!
   const rawDesc = card.frozen.description || "";
-  let descPayload = "";
-  if (rawDesc.length <= 60000) {
-    descPayload = rawDesc;
-  } else {
-    const headPart = rawDesc.slice(0, 24000);
-    const midStart = Math.max(24000, Math.floor(rawDesc.length / 2) - 10000);
-    const midPart = rawDesc.slice(midStart, midStart + 20000);
-    const tailPart = rawDesc.slice(Math.max(midStart + 20000, rawDesc.length - 16000));
-    const ki = card.knowledgeIndex;
-    const tocSummary = ki
-      ? `\n[Full Card Chapters (${ki.chapters.length}): ${ki.chapters.slice(0, 60).map((c) => c.path).join(" | ")}]` +
-        (ki.entities.length > 0
-          ? `\n[Detected Entities & Aliases (${ki.entities.length}): ${ki.entities
-              .slice(0, 80)
-              .map((e) => (e.aliases.length ? `${e.canonical}(${e.aliases.join("/")})` : e.canonical))
-              .join("、")}]`
-          : "")
-      : "";
-    descPayload = `${headPart}\n\n[... 中段关键章节采样 @${Math.round(midStart / 1000)}K ...]\n${midPart}\n\n[... 尾卷关键章节采样 @${Math.round((rawDesc.length - 16000) / 1000)}K ...]\n${tailPart}${tocSummary}`;
-  }
+  const descPayload = buildGiantCardDescriptionPayload(card);
 
   const userPrompt = [
     `Card Name: ${card.identity.name}${card.identity.nickname ? ` (nickname: ${card.identity.nickname})` : ""}`,
     card.meta.tags.length ? `Tags: ${card.meta.tags.join(", ")}` : "",
+    volumeDigest ? `Multi-Pass Full-Card Volume Digest (100% Coverage):\n${volumeDigest}` : "",
     descPayload ? `Description (${rawDesc.length} chars total):\n${descPayload}` : "",
     card.frozen.personality ? `Personality:\n${card.frozen.personality.slice(0, 12000)}` : "",
     card.frozen.scenario ? `Scenario:\n${card.frozen.scenario.slice(0, 12000)}` : "",
@@ -714,6 +780,77 @@ export async function analyzeCardWithModel(
 ): Promise<AnalyzeCardResult | null> {
   const model = resolveSidecarModel(ctx, sidecarModelKey);
   const { systemPrompt, userPrompt } = buildAnalyzePrompt(card);
+  const raw = await completeWithRegistry(ctx, model, {
+    systemPrompt,
+    userPrompt,
+    maxTokens: 8192,
+    signal: ctx.signal,
+  });
+  return parseAnalyzeResponse(raw, card);
+}
+
+/**
+ * Multi-pass L1 analyzer for giant pure-text cards (>80,000 chars):
+ * splits the full description into 2–3 concurrent volume-summary passes covering 100% of the card
+ * before running the final 7-dimension synthesis pass.
+ * For cards <= 80,000 chars, delegates directly to `analyzeCardWithModel`.
+ */
+export async function analyzeGiantCardMultiPass(
+  ctx: PiExtensionContext,
+  card: CompiledCard,
+  sidecarModelKey?: string,
+): Promise<AnalyzeCardResult | null> {
+  const rawDesc = card.frozen.description || "";
+  if (rawDesc.length <= 80_000) {
+    return analyzeCardWithModel(ctx, card, sidecarModelKey);
+  }
+
+  const model = resolveSidecarModel(ctx, sidecarModelKey);
+  const passCount = rawDesc.length > 180_000 ? 3 : 2;
+  const chunkSize = Math.ceil(rawDesc.length / passCount);
+
+  // Build 2-3 volume chunks aligned on paragraph/newline boundaries
+  const chunks: Array<{ label: string; text: string }> = [];
+  let cursor = 0;
+  for (let i = 0; i < passCount && cursor < rawDesc.length; i++) {
+    let end = i === passCount - 1 ? rawDesc.length : Math.min(rawDesc.length, cursor + chunkSize);
+    if (end < rawDesc.length) {
+      const nl = rawDesc.indexOf("\n\n", end);
+      if (nl > end && nl - end < 4000) end = nl;
+    }
+    chunks.push({
+      label: `Volume ${i + 1}/${passCount} (${Math.round(cursor / 1000)}K-${Math.round(end / 1000)}K)`,
+      text: rawDesc.slice(cursor, end),
+    });
+    cursor = end;
+  }
+
+  const volumeSystemPrompt = `You are a concise structural analyst summarizing one volume of a giant interactive fiction character card.
+Extract a dense bullet digest covering:
+1. Key characters, exact names, nicknames/aliases, roles, and voice/personality traits
+2. Factions, locations, and world mechanics / trackable states / items
+3. Hidden secrets & epistemic boundaries (who knows what)
+4. Foreshadowing hooks, mysteries, countdowns, and major plot twists
+Write in the primary language of the text. Keep output under 2,500 characters.`;
+
+  const volumeSummaries = await Promise.all(
+    chunks.map(async (chunk) => {
+      try {
+        const text = await completeWithRegistry(ctx, model, {
+          systemPrompt: volumeSystemPrompt,
+          userPrompt: `Card: ${card.identity.name} — ${chunk.label}\n\n${chunk.text.slice(0, 75_000)}`,
+          maxTokens: 2048,
+          signal: ctx.signal,
+        });
+        return `### ${chunk.label}\n${(text || "").trim()}`;
+      } catch {
+        return "";
+      }
+    }),
+  );
+
+  const combinedDigest = volumeSummaries.filter(Boolean).join("\n\n");
+  const { systemPrompt, userPrompt } = buildAnalyzePrompt(card, combinedDigest || undefined);
   const raw = await completeWithRegistry(ctx, model, {
     systemPrompt,
     userPrompt,

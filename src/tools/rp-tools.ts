@@ -33,6 +33,7 @@ import { buildEntityRegistry } from "../memory/entity-registry.js";
 import { recallCardKnowledge } from "../parser/card-knowledge.js";
 import { loadUiPrefs } from "../ui/file-picker.js";
 import { evaluateGate, isFactVisibleToActor } from "../engine/gates.js";
+import { estimateTokens } from "../context/token-budget.js";
 import { createLinesComponent, styleBold, styleDim, styleFg, wrapDisplayLine } from "../ui/renderers.js";
 
 export const RP_TOOL_NAMES = [
@@ -256,24 +257,78 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
       let statBonus: number | undefined;
 
       const curState = rt.getState();
+      const bonusNotes: string[] = [];
+      let totalAutoBonus = 0;
+
       if (statKey && curState.active) {
         const targetKey = statKey.toLowerCase();
         const actorPools = actor
           ? Object.entries(curState.stats).filter(([a]) => a.toLowerCase() === actor.toLowerCase())
           : Object.entries(curState.stats);
-        for (const [, statsMap] of actorPools.length > 0 ? actorPools : Object.entries(curState.stats)) {
+        for (const [poolActor, statsMap] of actorPools.length > 0 ? actorPools : Object.entries(curState.stats)) {
           for (const [k, v] of Object.entries(statsMap)) {
             if (k.toLowerCase() === targetKey && typeof v === "number" && Number.isFinite(v)) {
-              statBonus = Math.trunc(v);
+              const bounds = curState.statBounds[poolActor]?.[k];
+              if ((bounds?.max !== undefined && bounds.max >= 50) || v > 20) {
+                statBonus = Math.floor((v - 50) / 10);
+                bonusNotes.push(`stat ${k}=${v} -> ${statBonus >= 0 ? "+" : ""}${statBonus}`);
+              } else {
+                statBonus = Math.trunc(v);
+                bonusNotes.push(`stat ${k} ${statBonus >= 0 ? "+" : ""}${statBonus}`);
+              }
+              totalAutoBonus += statBonus;
               break;
             }
           }
           if (statBonus !== undefined) break;
         }
-        // Append stat bonus automatically when formula does not already carry an explicit +/- modifier
-        if (statBonus !== undefined && statBonus !== 0 && !/[+-]\s*\d+\s*$/.test(expr)) {
-          expr = `${expr}${statBonus > 0 ? "+" : ""}${statBonus}`;
+      }
+
+      // Factor Persona v2 skills modifier when rolling for player
+      const personaNameLow = (curState.currentPersona?.name ?? "").toLowerCase();
+      const isPlayerRoll =
+        !actor ||
+        actor.toLowerCase() === "player" ||
+        (Boolean(personaNameLow) && actor.toLowerCase() === personaNameLow);
+      if (curState.active && isPlayerRoll && curState.currentPersona?.skills?.length) {
+        const searchHay = `${statKey ?? ""} ${reason ?? ""}`.toLowerCase();
+        if (searchHay.trim()) {
+          const matchedSkill = curState.currentPersona.skills.find(
+            (sk) =>
+              typeof sk.modifier === "number" &&
+              Number.isFinite(sk.modifier) &&
+              sk.modifier !== 0 &&
+              sk.name.trim().length > 0 &&
+              searchHay.includes(sk.name.trim().toLowerCase()),
+          );
+          if (matchedSkill && matchedSkill.modifier) {
+            const mod = Math.trunc(matchedSkill.modifier);
+            totalAutoBonus += mod;
+            bonusNotes.push(`skill ${matchedSkill.name} ${mod >= 0 ? "+" : ""}${mod}`);
+          }
         }
+      }
+
+      // Factor active impairing conditions (-2 penalty)
+      if (curState.active) {
+        const IMPAIR_RE = /重伤|濒危|虚弱|中毒|束缚|眩晕|疲惫|瘫痪|wounded|injured|weakened|poisoned|restrained|stunned|exhausted/i;
+        const targetActors = new Set<string>();
+        if (actor) targetActors.add(actor.toLowerCase());
+        if (isPlayerRoll) {
+          targetActors.add("player");
+          if (personaNameLow) targetActors.add(personaNameLow);
+        }
+        const impairing = Object.values(curState.conditions).find(
+          (c) => targetActors.has(c.actorId.toLowerCase()) && IMPAIR_RE.test(c.label),
+        );
+        if (impairing) {
+          totalAutoBonus -= 2;
+          bonusNotes.push(`condition ${impairing.label} -2`);
+        }
+      }
+
+      if (totalAutoBonus !== 0 && !/[+-]\s*\d+\s*$/.test(expr)) {
+        expr = `${expr}${totalAutoBonus > 0 ? "+" : ""}${totalAutoBonus}`;
       }
 
       try {
@@ -313,7 +368,7 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
         const outcomeText = outcomeLabel ? ` -> ${outcomeLabel}${dc !== undefined ? ` (DC ${dc})` : ""}` : "";
         const keptInfo =
           res.keptRolls.length !== res.rolls.length ? ` kept [${res.keptRolls.join(", ")}]` : "";
-        const statInfo = statKey && statBonus !== undefined ? ` [stat ${statKey} ${statBonus >= 0 ? "+" : ""}${statBonus}]` : "";
+        const statInfo = bonusNotes.length > 0 ? ` [${bonusNotes.join("; ")}]` : "";
         const summary = `Roll ${res.expression}${statInfo}${actor ? ` [${actor}]` : ""}${reason ? ` (${reason})` : ""}: rolls [${res.rolls.join(", ")}]${keptInfo}${res.modifier ? ` ${res.modifier >= 0 ? "+" : ""}${res.modifier}` : ""} = ${res.total}${outcomeText}`;
         return {
           content: [{ type: "text", text: summary }],
@@ -1195,24 +1250,28 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
       }
       const action = params.action === "list" || params.action === "read" ? params.action : "search";
       const query = String(params.query ?? "").trim();
+      const registry = buildEntityRegistry({ card, extraCastCards: rt.getExtraCastCards(), state });
       const allLore = getAllLoreEntries(rt);
-      // Enforce spoiler gates across list, read, search, and semantic embedding search
+      // Enforce spoiler gates across list, read, search, and semantic embedding search (alias-aware)
       const visibleLore = allLore.filter(
-        (e) => (state.loreOverrides[e.id] ?? e.enabled) && e.content.trim().length > 0 && evaluateGate(e.gate, state),
+        (e) => (state.loreOverrides[e.id] ?? e.enabled) && e.content.trim().length > 0 && evaluateGate(e.gate, state, registry),
       );
 
       // Mode A: Paginated title directory (`list`) ported from dsh-tavern worldbook-files.js
       if (action === "list") {
         const offset = Math.max(0, Math.floor(Number(params.offset) || 0));
         const limit = Math.min(100, Math.max(1, Math.floor(Number(params.limit) || 30)));
-        const slice = visibleLore.slice(offset, offset + limit);
+        const listChapters =
+          card.knowledgeIndex && (card.knowledgeIndex.dualTrackActive || card.knowledgeIndex.chapters.length >= 2)
+            ? card.knowledgeIndex.chapters
+            : [];
         const combinedItems: Array<{ label: string }> = [
           ...visibleLore.map((e) => ({
             label: `[${e.constant ? "常驻" : "动态"}] ${e.title}${e.keys.length ? ` (${e.keys.slice(0, 4).join("/")})` : ""}`,
           })),
-          ...((card.knowledgeIndex?.dualTrackActive ? card.knowledgeIndex.chapters : []).map((ch) => ({
+          ...listChapters.map((ch) => ({
             label: `[卡体章节] ${ch.path} (~${ch.tokens}t)`,
-          }))),
+          })),
         ];
         const sliceCombined = combinedItems.slice(offset, offset + limit);
         const lines = sliceCombined.map((item, i) => `${offset + i + 1}. ${item.label}`);
@@ -1325,7 +1384,6 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
         return { isError: true, content: [{ type: "text", text: "query is required for action='search'." }], details: undefined };
       }
       const budget = typeof params.token_budget === "number" ? Math.min(8000, Math.max(300, params.token_budget)) : 2400;
-      const registry = buildEntityRegistry({ card, extraCastCards: rt.getExtraCastCards(), state });
 
       const loreRes = recallLoreWithGraphPpr({
         entries: visibleLore,
@@ -1346,7 +1404,7 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
 
       const qLower = query.toLowerCase();
       const qTokens = new Set(tokenizeHybrid(qLower));
-      const matchedFacts = getActiveFacts(state)
+      const matchedFacts = getActiveFacts(state, registry)
         .filter((f) => {
           if (f.statement.toLowerCase().includes(qLower) || f.entities.some((e) => e.toLowerCase().includes(qLower))) {
             return true;
@@ -1392,12 +1450,51 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
           for (const item of fused) {
             const entry = byId.get(item.id);
             if (!entry) continue;
-            const est = Math.ceil(entry.content.length / 2.2);
+            const est = estimateTokens(entry.content);
             if (usedTokens + est > budget && nextSelected.length > 0) continue;
             nextSelected.push(entry);
             usedTokens += est;
           }
           if (nextSelected.length > 0) loreRes.selected = nextSelected;
+        }
+      }
+      if (recallEmbCfg?.enabled && card.knowledgeIndex && card.knowledgeIndex.passages.length > 0) {
+        const kbPool = card.knowledgeIndex.passages.slice(0, 400);
+        const kbDocs = kbPool.map((p) => `${p.contextualPrefix} ${p.text.slice(0, 1200)}`);
+        const semKbHits = await rankBySemanticSimilarity(recallEmbCfg, query, kbDocs, 0.28);
+        if (semKbHits && semKbHits.length > 0) {
+          const bmKbIds = cardKbRes.passages.map((p) => p.id);
+          const semKbIds = semKbHits.slice(0, 10).map((h) => kbPool[h.index]!.id);
+          const fusedKb = reciprocalRankFusion(bmKbIds, semKbIds, 60);
+          const byKbId = new Map(kbPool.map((p) => [p.id, p]));
+          const existingById = new Map(cardKbRes.passages.map((p) => [p.id, p]));
+          const kbBudget = Math.min(3200, budget);
+          const nextPassages: typeof cardKbRes.passages = [];
+          let usedKbTokens = 0;
+          for (const item of fusedKb) {
+            if (nextPassages.length >= 6) break;
+            const ex = existingById.get(item.id);
+            const rawP = byKbId.get(item.id);
+            if (!ex && !rawP) continue;
+            const est = ex ? ex.tokens : estimateTokens(rawP!.text);
+            if (usedKbTokens + est > kbBudget && nextPassages.length > 0) continue;
+            nextPassages.push(
+              ex ?? {
+                id: rawP!.id,
+                chapterId: rawP!.chapterId,
+                chapterPath: rawP!.chapterPath,
+                text: rawP!.text,
+                score: Number((item.score * 100).toFixed(2)),
+                reason: "semantic_rrf",
+                matchedEntities: rawP!.entities ?? [],
+                tokens: est,
+              },
+            );
+            usedKbTokens += est;
+          }
+          if (nextPassages.length > 0) {
+            cardKbRes.passages = nextPassages;
+          }
         }
       }
 
@@ -1418,7 +1515,7 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
       if (matchedFacts.length > 0) {
         parts.push(`## Matching Facts\n${matchedFacts.map((f) => `- [${f.id} | T${f.validFromTurn}] ${f.statement}`).join("\n")}`);
       } else {
-        const histFacts = getHistoricalFacts(state)
+        const histFacts = getHistoricalFacts(state, registry)
           .filter(
             (f) =>
               f.statement.toLowerCase().includes(qLower) ||
@@ -1489,8 +1586,12 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
       const branch = ctx?.sessionManager?.getBranch?.() ?? [];
       const scope = rt.getHistoryRecallScope?.() ?? createTurnRecallScope();
       const cooldowns = rt.getHistoryRecallCooldowns?.() ?? [];
+      const cardForHist = rt.getCard();
+      const histRegistry = cardForHist
+        ? buildEntityRegistry({ card: cardForHist, extraCastCards: rt.getExtraCastCards(), state })
+        : undefined;
       try {
-        const { result, nextCooldowns } = recallHistory({
+        const recallOpts = {
           branch,
           query: typeof params.query === "string" ? params.query : undefined,
           turn: typeof params.turn === "number" ? params.turn : undefined,
@@ -1499,7 +1600,11 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
           scope,
           cooldowns,
           cacheScopeId: state.cardSlug ?? "rp",
-        });
+          hiddenEntryIds: state.hiddenEntryIds,
+          hiddenFingerprints: state.hiddenFingerprints,
+          registry: histRegistry,
+        };
+        const { result, nextCooldowns } = recallHistory(recallOpts as Parameters<typeof recallHistory>[0]);
         rt.setHistoryRecallCooldowns?.(nextCooldowns);
 
         // Optional Hybrid Semantic RRF fusion when Embedding endpoint is configured in Settings
@@ -1588,16 +1693,22 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
 
       // Compute calendar anchor using the BEFORE-tick `worldTimeLabel` prior to committing `clock_tick`
       let temporalNote = "";
+      let autoWorldTimeLabel: string | undefined;
+      let jumpYears = 0;
+      let lifespanProfile: ReturnType<typeof detectLifespanProfile> | undefined;
       if (typeof params.day_delta === "number" && params.day_delta >= 365) {
-        const yrs = Math.round(params.day_delta / 365);
-        const anchor = computeCalendarAnchor(prevWorldTimeLabel, yrs, params.day_delta);
-        if (anchor) temporalNote += ` | ${anchor.exactHint}`;
+        jumpYears = Math.round(params.day_delta / 365);
+        const anchor = computeCalendarAnchor(prevWorldTimeLabel, jumpYears, params.day_delta);
+        if (anchor) {
+          temporalNote += ` | ${anchor.exactHint}`;
+          if (anchor.targetEraLabel) autoWorldTimeLabel = anchor.targetEraLabel;
+        }
         const card = rt.getCard();
-        const profile = detectLifespanProfile(
+        lifespanProfile = detectLifespanProfile(
           `${card?.frozen.description ?? ""} ${card?.frozen.scenario ?? ""} ${state.archetype}`,
         );
-        if (profile === "mortal" && yrs >= 60) {
-          temporalNote += ` | Temporal warning: +${yrs} years exceeds normal mortal lifespan; reflect aging/mortality or generational shift rather than keeping mortal characters ageless.`;
+        if (lifespanProfile === "mortal" && jumpYears >= 60) {
+          temporalNote += ` | Temporal warning: +${jumpYears} years exceeds normal mortal lifespan; reflect aging/mortality or generational shift rather than keeping mortal characters ageless.`;
         }
       }
 
@@ -1610,12 +1721,31 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
         turn: state.turn,
       });
 
-      if (typeof params.day_delta === "number" || typeof params.world_time_label === "string") {
+      const explicitLabel = typeof params.world_time_label === "string" && params.world_time_label.trim()
+        ? params.world_time_label.trim()
+        : undefined;
+      const effectiveLabel = explicitLabel ?? autoWorldTimeLabel;
+      if (typeof params.day_delta === "number" || effectiveLabel !== undefined) {
         rt.commitTx({
           kind: "clock_tick",
           beatDelta: 0,
           dayDelta: typeof params.day_delta === "number" ? params.day_delta : undefined,
-          worldTimeLabel: typeof params.world_time_label === "string" ? params.world_time_label : undefined,
+          worldTimeLabel: effectiveLabel,
+        });
+      }
+
+      if (jumpYears >= 15) {
+        const continuityDirective =
+          lifespanProfile === "mortal" && jumpYears >= 60
+            ? `[时间跨度守卫 +${jumpYears}年] 已跨越 ${jumpYears} 年${effectiveLabel ? `（现为 ${effectiveLabel}）` : ""}：凡人角色必须体现衰老、代际更迭或逝去，严禁无视岁月流逝。`
+            : `[时间跨度守卫 +${jumpYears}年] 已跨越 ${jumpYears} 年${effectiveLabel ? `（现为 ${effectiveLabel}）` : ""}：请自然体现人物成长、外貌/身份变迁与时代格局变化。`;
+        rt.commitTx({
+          kind: "note_set",
+          note: {
+            id: `era_continuity_${state.turn}`,
+            text: continuityDirective,
+            remainingTurns: 2,
+          },
         });
       }
 
@@ -1669,16 +1799,80 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
       }
       const actor = String(params.actor ?? "").trim();
       const situation = String(params.situation ?? "").trim();
-      const visibleFacts = getActiveFacts(state).filter((f) => isFactVisibleToActor(f, actor));
-      const actorBeliefs = state.beliefs.filter((b) => b.actorId.toLowerCase() === actor.toLowerCase()).slice(-6);
-      const actorLower = actor.toLowerCase();
-      const cfsmKey = Object.keys(state.cfsmStates).find((k) => k.toLowerCase() === actorLower);
+      const cardForDelib = rt.getCard();
+      const registry = cardForDelib
+        ? buildEntityRegistry({ card: cardForDelib, extraCastCards: rt.getExtraCastCards(), state })
+        : undefined;
+      const normName = (n: string) => (registry ? registry.resolveCanonical(n).toLowerCase() : n.trim().toLowerCase());
+      const actorCanonLow = normName(actor);
+
+      const visibleFacts = getActiveFacts(state, registry).filter((f) => isFactVisibleToActor(f, actor, registry));
+      const actorBeliefs = state.beliefs.filter((b) => normName(b.actorId) === actorCanonLow).slice(-6);
+      const cfsmKey = Object.keys(state.cfsmStates).find((k) => normName(k) === actorCanonLow);
       const actorCfsm = cfsmKey ? state.cfsmStates[cfsmKey] ?? {} : {};
+
+      const agenda = Object.values(state.npcAgendas).find((a) => normName(a.actorId) === actorCanonLow);
+      const bonds = Object.values(state.pairBonds).filter(
+        (b) => normName(b.actorA) === actorCanonLow || normName(b.actorB) === actorCanonLow,
+      );
+      const commitments = Array.from(state.commitments.values()).filter(
+        (c) => c.status === "active" && (normName(c.actor) === actorCanonLow || normName(c.target) === actorCanonLow),
+      );
+      const phys = Object.values(state.physicalState).find((p) => normName(p.actorId) === actorCanonLow);
+      const conditions = Object.values(state.conditions).filter((c) => normName(c.actorId) === actorCanonLow);
+      const voiceAnchor =
+        Object.values(state.voiceAnchors).find((v) => normName(v.actorId) === actorCanonLow) ??
+        cardForDelib?.worldProfile?.voiceAnchors?.find((v) => normName(v.actorId) === actorCanonLow);
+      const relevantFactions = Object.values(state.factions).filter(
+        (f) => f.heat >= 3 || Math.abs(f.standing) >= 25 || (f.note && f.note.toLowerCase().includes(actor.toLowerCase())),
+      ).slice(0, 4);
 
       const lines: string[] = [`# Isolated Epistemic View: ${actor}`];
       if (situation) lines.push(`Situation: ${situation}`);
       if (Object.keys(actorCfsm).length > 0) {
         lines.push(`CFSM: ${Object.entries(actorCfsm).map(([a, r]) => `${a}=${r.state}`).join(", ")}`);
+      }
+      if (phys) {
+        const physParts = [
+          phys.attire || phys.outfit ? `attire=${phys.attire || phys.outfit}` : null,
+          phys.condition ? `condition=${phys.condition}` : null,
+          phys.holding ? `holding=${phys.holding}` : null,
+          phys.position || phys.posture ? `position=${phys.position || phys.posture}` : null,
+        ].filter(Boolean);
+        if (physParts.length > 0) lines.push(`Physical State: ${physParts.join(" | ")}`);
+      }
+      if (conditions.length > 0) {
+        lines.push(
+          `Active Conditions: ${conditions.map((c) => `${c.label}${c.remainingTurns !== null ? ` (${c.remainingTurns}t)` : ""}`).join(", ")}`,
+        );
+      }
+      if (voiceAnchor) {
+        const samples = voiceAnchor.speechSamples.slice(0, 3).map((s) => `"${s}"`).join(" / ");
+        lines.push(
+          `Voice & Backbone: ${voiceAnchor.backbone}` +
+            (samples ? ` | Samples: ${samples}` : "") +
+            (voiceAnchor.tabooBehaviors ? ` | Taboo: ${voiceAnchor.tabooBehaviors}` : ""),
+        );
+      }
+      if (agenda) {
+        lines.push(
+          `Current Agenda: ${agenda.currentActivity} (Goal: ${agenda.goal}${typeof agenda.etaTurns === "number" ? ` · ETA ${agenda.etaTurns}t` : ""})`,
+        );
+      }
+      if (bonds.length > 0) {
+        lines.push(
+          `Pair Bonds:\n${bonds.map((b) => `- ${b.actorA} ↔ ${b.actorB}: ${b.stance} (tension ${b.tension})${b.note ? ` — ${b.note}` : ""}`).join("\n")}`,
+        );
+      }
+      if (commitments.length > 0) {
+        lines.push(
+          `Active Commitments:\n${commitments.map((c) => `- ${c.actor} → ${c.target}: ${c.promise}${c.dueTurn !== undefined ? ` (due T${c.dueTurn})` : ""}`).join("\n")}`,
+        );
+      }
+      if (relevantFactions.length > 0) {
+        lines.push(
+          `Relevant Factions:\n${relevantFactions.map((f) => `- ${f.name}: standing=${f.standing}, heat=${f.heat}${f.note ? ` (${f.note})` : ""}`).join("\n")}`,
+        );
       }
       lines.push(
         `Known Facts (${visibleFacts.length}):\n` +

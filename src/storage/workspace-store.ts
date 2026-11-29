@@ -10,7 +10,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { CompiledCard, CompiledLoreBook, CompiledPreset, PersonaProfile } from "../types.js";
+import type { CompiledCard, CompiledLoreBook, CompiledLoreEntry, CompiledPreset, PersonaProfile } from "../types.js";
 import type { UnpackedAsset } from "../parser/unpack.js";
 import { sanitizeZipEntryPath } from "../parser/unpack.js";
 import { compileCardKnowledgeIndex, computeCardKnowledgeHash } from "../parser/card-knowledge.js";
@@ -181,7 +181,14 @@ export function listAllCardSummaries(cwd: string): CardSummaryEntry[] {
       const key = `${source}:${slug}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      const card = loadCompiledCard(baseDir, slug);
+      let card: CompiledCard | null = null;
+      try {
+        const safeSlug = assertSafeSegment(slug, "card slug");
+        const compiledPath = resolveInsideRoot(path.join(baseDir, "cards"), safeSlug, "card.compiled.json");
+        card = readJsonSafe<CompiledCard>(compiledPath);
+      } catch {
+        continue;
+      }
       if (!card) continue;
       results.push({
         slug,
@@ -397,3 +404,51 @@ export function deletePersona(cwd: string, personaId: string): boolean {
   return removed;
 }
 
+/**
+ * Resolve the default PersonaProfile for a card with SillyTavern-style priority:
+ *  1. Card-bound persona (`boundCardSlugs?.includes(cardSlug)`)
+ *  2. Global default persona (`isDefault === true`)
+ *  3. Last-used persona (`lastPersonaId`)
+ */
+export function resolveDefaultPersonaForCard(
+  cwd: string,
+  cardSlug: string,
+  lastPersonaId?: string,
+): PersonaProfile | null {
+  const saved = loadPersonas(cwd);
+  if (saved.length === 0) return null;
+  const bound = saved.find((p) => Array.isArray(p.boundCardSlugs) && p.boundCardSlugs.includes(cardSlug));
+  if (bound) return bound;
+  const def = saved.find((p) => p.isDefault === true);
+  if (def) return def;
+  if (lastPersonaId) {
+    const last = saved.find((p) => p.id === lastPersonaId);
+    if (last) return last;
+  }
+  return null;
+}
+
+/** Load SillyTavern-style Global Lorebook entries (project overrides global library by entry id). */
+export function loadGlobalLoreEntries(cwd: string): CompiledLoreEntry[] {
+  const lib = readJsonSafe<CompiledLoreEntry[]>(path.join(getGlobalLibraryDir(), "global-lore.json")) ?? [];
+  const proj = readJsonSafe<CompiledLoreEntry[]>(path.join(getProjectRpDir(cwd), "global-lore.json")) ?? [];
+  const byId = new Map<string, CompiledLoreEntry>();
+  for (const e of [...lib, ...proj]) {
+    if (e?.id && typeof e.content === "string") {
+      byId.set(e.id, { ...e, scope: "global" });
+    }
+  }
+  return Array.from(byId.values());
+}
+
+/** Save Global Lorebook entries to either the global library or project `.pi/rp/` scope. */
+export function saveGlobalLoreBook(
+  cwd: string,
+  entries: CompiledLoreEntry[],
+  scope: "project" | "library" = "library",
+): void {
+  const baseDir = scope === "project" ? getProjectRpDir(cwd) : getGlobalLibraryDir();
+  const filePath = path.join(baseDir, "global-lore.json");
+  const normalized = entries.map((e) => ({ ...e, scope: "global" as const }));
+  writeJson(filePath, normalized);
+}

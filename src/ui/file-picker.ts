@@ -45,6 +45,29 @@ export const DEFAULT_QUICK_REPLIES: QuickReplyItem[] = [
   { id: "qr_dialogue", label: "💬 预填动作+对白模板", text: "（动作与神态）「……」", mode: "editor" },
 ];
 
+
+export const CN_SLOP_PACK: string[] = [
+  "眼底闪过一丝",
+  "空气仿佛凝固",
+  "喉结滚动",
+  "嘴角勾起一抹",
+  "指节发白",
+  "心头一震",
+  "深吸一口气",
+  "微微一怔",
+];
+
+export const EN_SLOP_PACK: string[] = [
+  "shiver down",
+  "couldn't help but",
+  "a testament to",
+  "let out a breath",
+  "eyes darkened",
+  "predatory smile",
+  "pregnant pause",
+  "ministrations",
+];
+
 const VALID_EXTS = new Set([".png", ".charx", ".json"]);
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", "coverage", ".cache"]);
 const SKIP_JSON_NAMES = new Set([
@@ -189,15 +212,17 @@ export function getQuickImportRoots(cwd: string): Array<{ label: string; dir: st
 }
 
 /** Smartly scan workspace + common download folders for verified RP assets (sorted newest first). */
+const MAX_SNIFF_FILES = 40;
+
 export function smartDiscoverRpFiles(cwd: string, limit = 24): CandidateFile[] {
-  const results: CandidateFile[] = [];
+  const rawCandidates: Array<{ full: string; canonical: string; rootDir: string; baseLabel: string; mtimeMs: number }> = [];
   const seen = new Set<string>();
   const home = os.homedir();
   const prefs = loadUiPrefs();
 
-  const scanDir = (dir: string, maxDepth: number, baseLabel: string) => {
+  const collectDir = (dir: string, maxDepth: number, baseLabel: string) => {
     const walk = (curr: string, depth: number) => {
-      if (depth > maxDepth || results.length >= limit) return;
+      if (depth > maxDepth || rawCandidates.length >= MAX_SNIFF_FILES * 4) return;
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(curr, { withFileTypes: true });
@@ -205,7 +230,7 @@ export function smartDiscoverRpFiles(cwd: string, limit = 24): CandidateFile[] {
         return;
       }
       for (const ent of entries) {
-        if (results.length >= limit) break;
+        if (rawCandidates.length >= MAX_SNIFF_FILES * 4) break;
         if (ent.name.startsWith(".") && ent.name !== ".pi") continue;
         const full = path.join(curr, ent.name);
         if (ent.isDirectory()) {
@@ -215,50 +240,60 @@ export function smartDiscoverRpFiles(cwd: string, limit = 24): CandidateFile[] {
         } else if (ent.isFile()) {
           const ext = path.extname(ent.name).toLowerCase();
           if (!VALID_EXTS.has(ext)) continue;
+          if (SKIP_JSON_NAMES.has(ent.name.toLowerCase())) continue;
           let canonical = path.resolve(full);
+          let mtimeMs = 0;
           try {
             canonical = fs.realpathSync(full);
+            mtimeMs = fs.statSync(full).mtimeMs;
           } catch {
-            // Fall back to resolved path
+            continue;
           }
           if (seen.has(canonical)) continue;
-          const info = classifyCandidateFile(full, dir);
-          if (info) {
-            seen.add(canonical);
-            results.push({
-              ...info,
-              displayPath: baseLabel ? `${baseLabel}/${info.displayPath}` : info.displayPath,
-            });
-          }
+          seen.add(canonical);
+          rawCandidates.push({ full, canonical, rootDir: dir, baseLabel, mtimeMs });
         }
       }
     };
     walk(dir, 0);
   };
 
-  // Scan workspace up to depth 2
-  scanDir(cwd, 2, ".");
-  // Scan last import dir (depth 1)
+  // Collect metadata first (fast stat), then sort newest-first BEFORE sniffing file headers!
+  collectDir(cwd, 2, ".");
   if (prefs.lastImportDir && path.resolve(prefs.lastImportDir) !== path.resolve(cwd)) {
-    scanDir(prefs.lastImportDir, 1, "上次目录");
+    collectDir(prefs.lastImportDir, 1, "上次目录");
   }
-  // Scan Downloads (depth 1) — super common place for SillyTavern PNG/JSON downloads!
   const downloadDirs: Array<{ dir: string; label: string }> = [
     { dir: path.join(home, "Downloads"), label: "Downloads" },
     { dir: "/sdcard/Download", label: "Android/Download" },
   ];
   for (const { dir: dl, label } of downloadDirs) {
     if (fs.existsSync(dl)) {
-      scanDir(dl, 1, label);
+      collectDir(dl, 1, label);
     }
   }
 
-  return results.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, limit);
+  rawCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const results: CandidateFile[] = [];
+  for (const cand of rawCandidates.slice(0, MAX_SNIFF_FILES)) {
+    if (results.length >= limit) break;
+    const info = classifyCandidateFile(cand.full, cand.rootDir);
+    if (info) {
+      results.push({
+        ...info,
+        displayPath: cand.baseLabel ? `${cand.baseLabel}/${info.displayPath}` : info.displayPath,
+      });
+    }
+  }
+
+  return results;
 }
 
 /** Interactive directory browser letting the user click through folders & pick 1 or batch files. */
 async function browseDirectory(ctx: PiExtensionContext, startDir: string): Promise<string[] | null> {
   let currentDir = path.resolve(startDir);
+  let page = 0;
+  const pageSize = 20;
 
   while (true) {
     let entries: fs.Dirent[];
@@ -292,6 +327,7 @@ async function browseDirectory(ctx: PiExtensionContext, startDir: string): Promi
       options.push(`↩ 上级目录 (${parentDir})`);
       actions.push(async () => {
         currentDir = parentDir;
+        page = 0;
         return "continue";
       });
     }
@@ -302,15 +338,41 @@ async function browseDirectory(ctx: PiExtensionContext, startDir: string): Promi
       actions.push(async () => cardFiles.map((f) => f.fullPath));
     }
 
-    for (const f of files.slice(0, 30)) {
-      options.push(`${f.kindBadge} ${f.name}  (${formatFileSize(f.sizeBytes)})`);
-      actions.push(async () => [f.fullPath]);
+    const combinedItems: Array<{ label: string; run: () => Promise<string[] | "continue" | null> }> = [
+      ...files.map((f) => ({
+        label: `${f.kindBadge} ${f.name}  (${formatFileSize(f.sizeBytes)})`,
+        run: async () => [f.fullPath],
+      })),
+      ...subdirs.map((d) => ({
+        label: `📁 ${d}/`,
+        run: async () => {
+          currentDir = path.join(currentDir, d);
+          page = 0;
+          return "continue" as const;
+        },
+      })),
+    ];
+
+    const totalPages = Math.max(1, Math.ceil(combinedItems.length / pageSize));
+    if (page >= totalPages) page = totalPages - 1;
+    const pageSlice = combinedItems.slice(page * pageSize, (page + 1) * pageSize);
+
+    for (const item of pageSlice) {
+      options.push(item.label);
+      actions.push(item.run);
     }
 
-    for (const d of subdirs.slice(0, 25)) {
-      options.push(`📁 ${d}/`);
+    if (page > 0) {
+      options.push(`◀ 上一页 (${page}/${totalPages})`);
       actions.push(async () => {
-        currentDir = path.join(currentDir, d);
+        page -= 1;
+        return "continue";
+      });
+    }
+    if (page + 1 < totalPages) {
+      options.push(`▶ 下一页 (${page + 2}/${totalPages})`);
+      actions.push(async () => {
+        page += 1;
         return "continue";
       });
     }
@@ -319,8 +381,9 @@ async function browseDirectory(ctx: PiExtensionContext, startDir: string): Promi
     actions.push(async () => null);
 
     const shortDir = currentDir.length > 52 ? `…${currentDir.slice(-49)}` : currentDir;
+    const pageBadge = totalPages > 1 ? ` · 第 ${page + 1}/${totalPages} 页` : "";
     const pick = await ctx.ui.select(
-      `📂 浏览目录：${shortDir}（${files.length} 个可导入文件）`,
+      `📂 浏览目录：${shortDir}（${files.length} 文件 / ${subdirs.length} 目录${pageBadge}）`,
       options,
     );
     if (!pick) return null;

@@ -375,12 +375,12 @@ test("v4-6: Real evaluateNarrativeHealth detects prose looping & world stagnatio
   assert.ok(repeating.repetitionScore >= 0.42);
   assert.ok(repeating.antiRepetitionCue);
 
-  // Real stagnation (4+ turns without meaningful progress) -> fires antiStagnationCue on mystery, silent on slice-of-life!
-  state.turn = 9;
+  // Real stagnation (10+ turns without meaningful progress when prose is fresh) -> fires antiStagnationCue on mystery, silent on slice-of-life!
+  state.turn = 14;
   state.lastMeaningfulProgressTurn = 4;
   const stagnant = evaluateNarrativeHealth(state, healthyMsgs);
   assert.equal(stagnant.status, "stagnant");
-  assert.equal(stagnant.stagnantTurns, 5);
+  assert.equal(stagnant.stagnantTurns, 10);
   assert.ok(stagnant.antiStagnationCue);
 
   state.archetype = "slice-of-life";

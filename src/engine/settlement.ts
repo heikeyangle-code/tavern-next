@@ -22,7 +22,8 @@ import type {
 } from "../types.js";
 import { RP_ENTRY_TYPE, applyRpTx } from "./state-replay.js";
 import { canCompleteWithRegistry, completeWithRegistry, extractJsonObject, resolveSidecarModel } from "./llm-helper.js";
-import { computeCheckedStatValue, validateCfsmTransition, validateInventoryPatch } from "./cfsm.js";
+import { computeCheckedStatValue, resolveCanonicalStatKey, validateCfsmTransition, validateInventoryPatch } from "./cfsm.js";
+import type { EntityRegistry } from "../memory/entity-registry.js";
 import { selectFactsForConflictCheck } from "../memory/bitemporal.js";
 import { tickLoreRuntime } from "../memory/graph-ppr.js";
 import { evaluateActiveStorylets } from "../context/zone-builder.js";
@@ -82,36 +83,6 @@ export function runDeterministicTurnSettlement(options: {
  * Fails silently on any error so narrative UX is never interrupted.
  */
 
-const STAT_SYNONYM_GROUPS: string[][] = [
-  ["好感度", "好感", "affection", "favor", "favorability", "love"],
-  ["信任度", "信任", "trust"],
-  ["警戒度", "警戒", "警惕", "alert", "suspicion", "疑心"],
-  ["生命值", "生命", "血量", "体力", "hp", "health"],
-  ["理智值", "理智", "san", "sanity"],
-  ["银两", "金钱", "金币", "钱财", "货币", "gold", "silver", "money"],
-  ["声望", "名望", "reputation", "fame"],
-];
-
-/** Prevent duplicate synonym keys (e.g., creating "好感" when "好感度" already exists on actor). */
-function resolveCanonicalStatKey(state: SessionRpState, actorId: string, rawKey: string): string {
-  const existing = Object.keys(state.stats[actorId] ?? {});
-  if (existing.length === 0) return rawKey;
-  const lower = rawKey.toLowerCase();
-  const exact = existing.find((k) => k.toLowerCase() === lower);
-  if (exact) return exact;
-  for (const group of STAT_SYNONYM_GROUPS) {
-    if (group.includes(lower)) {
-      const matched = existing.find((k) => group.includes(k.toLowerCase()));
-      if (matched) return matched;
-    }
-  }
-  const fuzzy = existing.find((k) => {
-    const kl = k.toLowerCase();
-    return (kl.length >= 2 && lower.length >= 2) && (kl.startsWith(lower) || lower.startsWith(kl));
-  });
-  return fuzzy ?? rawKey;
-}
-
 export async function runSidecarLightSettlement(options: {
   pi: PiExtensionAPI;
   ctx: PiExtensionContext;
@@ -120,8 +91,9 @@ export async function runSidecarLightSettlement(options: {
   isStale?: () => boolean;
   lastUserText: string;
   lastAssistantText: string;
+  registry?: EntityRegistry;
 }): Promise<number> {
-  const { pi, ctx, state, getState, isStale, lastUserText, lastAssistantText } = options;
+  const { pi, ctx, state, getState, isStale, lastUserText, lastAssistantText, registry } = options;
   if (!state.active || state.settlementMode !== "sidecar-light") return 0;
   if (!lastAssistantText.trim()) return 0;
 
@@ -174,6 +146,15 @@ export async function runSidecarLightSettlement(options: {
   if (includeExtendedFields || Object.keys(state.pairBonds).length > 0) {
     schemaFields.push(`"pairBonds": [{"actorA":"...","actorB":"...","stance":"...","tension":number,"note":"..."}]`);
   }
+  if (includeExtendedFields || state.commitments.size > 0) {
+    schemaFields.push(`"commitments": [{"id":"optional","actor":"...","target":"...","promise":"...","dueTurn":number|null,"dueLabel":"...","status":"active"|"fulfilled"|"broken"}]`);
+  }
+  if (includeExtendedFields || Object.keys(state.factions).length > 0) {
+    schemaFields.push(`"factions": [{"name":"...","standing":number,"heat":number,"stance":"...","note":"..."}]`);
+  }
+  if (includeExtendedFields || state.consequences.size > 0) {
+    schemaFields.push(`"consequences": [{"id":"optional","choice":"...","consequence":"...","entities":["..."],"weight":"low"|"medium"|"high","status":"pending"|"resolved"}]`);
+  }
   if (state.modules.stats) {
     schemaFields.push(`"stats": [{"actorId":"...","key":"...","op":"set"|"add","value":number|string|boolean,"reason":"..."}]`);
   }
@@ -209,6 +190,7 @@ export async function runSidecarLightSettlement(options: {
     `${lastUserText}\n${lastAssistantText}`,
     10,
     15,
+    registry,
   );
   const activeFactsSummary = conflictCandidates
     .map((f) => `[${f.id} | T${f.validFromTurn}] ${f.statement}`)
@@ -285,6 +267,9 @@ export async function runSidecarLightSettlement(options: {
       spatialNotes?: string | null;
       agendas?: Array<{ actorId?: string; goal?: string; currentActivity?: string; etaTurns?: number | null }>;
       pairBonds?: Array<{ actorA?: string; actorB?: string; stance?: string; tension?: number; note?: string }>;
+      commitments?: Array<{ id?: string; actor?: string; target?: string; promise?: string; dueTurn?: number | null; dueLabel?: string; status?: "active" | "fulfilled" | "broken" }>;
+      factions?: Array<{ name?: string; standing?: number; heat?: number; stance?: string; note?: string }>;
+      consequences?: Array<{ id?: string; choice?: string; consequence?: string; entities?: string[]; weight?: "low" | "medium" | "high"; status?: "pending" | "resolved" }>;
     }>(rawText);
     if (!parsed) {
       state.lastSidecarStatus = { turn: state.turn, ok: false, summary: "failed to parse sidecar JSON" };
@@ -376,7 +361,7 @@ export async function runSidecarLightSettlement(options: {
         f.public === false
           ? explicitWitnesses.length > 0
             ? explicitWitnesses
-            : ["user"]
+            : ["player"]
           : "public";
       const fact: BiTemporalFact = {
         id: `fact_t${state.turn}_${committed}`,
@@ -618,6 +603,102 @@ export async function runSidecarLightSettlement(options: {
           tension: typeof pb.tension === "number" && Number.isFinite(pb.tension) ? pb.tension : 0,
           note: typeof pb.note === "string" ? pb.note.trim() : "",
           updatedTurn: state.turn,
+        },
+      });
+    }
+
+    // 11. Commitments / Promises
+    for (const cm of parsed.commitments ?? []) {
+      const existing = typeof cm.id === "string" && cm.id.trim() ? state.commitments.get(cm.id.trim()) : undefined;
+      const status: "active" | "fulfilled" | "broken" =
+        cm.status === "fulfilled" || cm.status === "broken" ? cm.status : "active";
+      if (existing) {
+        commit({
+          kind: "commitment_upsert",
+          commitment: {
+            ...existing,
+            status,
+            ...(typeof cm.dueTurn === "number" && Number.isFinite(cm.dueTurn) ? { dueTurn: Math.trunc(cm.dueTurn) } : {}),
+            ...(typeof cm.dueLabel === "string" && cm.dueLabel.trim() ? { dueLabel: cm.dueLabel.trim() } : {}),
+          },
+        });
+        continue;
+      }
+      const actor = cm.actor?.trim();
+      const target = cm.target?.trim();
+      const promise = cm.promise?.trim();
+      if (!actor || !target || !promise) continue;
+      commit({
+        kind: "commitment_upsert",
+        commitment: {
+          id: `prom_t${state.turn}_${committed}`,
+          actor,
+          target,
+          promise,
+          dueTurn: typeof cm.dueTurn === "number" && Number.isFinite(cm.dueTurn) ? Math.trunc(cm.dueTurn) : undefined,
+          dueLabel: typeof cm.dueLabel === "string" && cm.dueLabel.trim() ? cm.dueLabel.trim() : undefined,
+          createdTurn: state.turn,
+          status,
+        },
+      });
+    }
+
+    // 12. Factions / Standing & Heat
+    for (const fac of parsed.factions ?? []) {
+      const name = fac.name?.trim();
+      if (!name) continue;
+      const prev = state.factions[name];
+      const standing = typeof fac.standing === "number" && Number.isFinite(fac.standing) ? fac.standing : (prev?.standing ?? 0);
+      const heat = typeof fac.heat === "number" && Number.isFinite(fac.heat) ? fac.heat : (prev?.heat ?? 0);
+      const stance =
+        fac.stance?.trim() ||
+        (standing <= -50 ? "敌对" : standing <= -15 ? "戒备" : standing >= 50 ? "盟友" : standing >= 15 ? "友善" : "中立");
+      commit({
+        kind: "faction_upsert",
+        faction: {
+          name,
+          standing,
+          heat,
+          stance,
+          note: fac.note?.trim() || prev?.note,
+          updatedTurn: state.turn,
+        },
+      });
+    }
+
+    // 13. Consequence Echoes
+    for (const ec of parsed.consequences ?? []) {
+      const existing = typeof ec.id === "string" && ec.id.trim() ? state.consequences.get(ec.id.trim()) : undefined;
+      if (existing) {
+        const nextStatus = ec.status === "resolved" ? "resolved" : existing.status;
+        commit({
+          kind: "consequence_upsert",
+          echo: {
+            ...existing,
+            status: nextStatus,
+            ...(nextStatus === "resolved" ? { echoedTurn: state.turn } : {}),
+          },
+        });
+        continue;
+      }
+      const choice = ec.choice?.trim();
+      const consequence = ec.consequence?.trim();
+      if (!choice || !consequence) continue;
+      const weight = ec.weight === "low" || ec.weight === "high" ? ec.weight : "medium";
+      const entities = Array.isArray(ec.entities)
+        ? ec.entities.map((e) => String(e).trim()).filter(Boolean)
+        : [...state.presentNpcs.slice(0, 3), ...(state.location ? [state.location] : [])];
+      commit({
+        kind: "consequence_upsert",
+        echo: {
+          id: `echo_t${state.turn}_${committed}`,
+          choice,
+          consequence,
+          entities,
+          weight,
+          plantedTurn: state.turn,
+          status: ec.status === "resolved" ? "resolved" : "pending",
+          ...(ec.status === "resolved" ? { echoedTurn: state.turn } : {}),
         },
       });
     }

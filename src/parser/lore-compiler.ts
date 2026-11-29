@@ -7,8 +7,9 @@
  *      @@exclude_keys (independent field — NEVER clobbers selectiveLogic!),
  *      @@ignore_on_max_context, @@depth, @@reverse_depth, @@position, @@role,
  *      @@scan_depth, @@use_regex, @@match_whole_words, @@case_sensitive.
+ *  - Preserves original `@@`/`@@@` header lines in `rawDecorators` for lossless CCV3 export.
  *  - Enforces ReDoS-safe regex compilation (including inline `/pattern/flags` keys).
- *  - Performs one-time static scan for `match_character_*` flags.
+ *  - Performs one-time static scan for `match_character_*` flags and parses `matchPersonaDescription`.
  *  - Extracts entity index terms for local HippoRAG 2 PPR graph recall.
  */
 
@@ -288,6 +289,7 @@ function mapPositionValue(raw: unknown): number | undefined {
 
 export interface ParsedDecorators {
   cleanedContent: string;
+  rawDecorators: string[];
   forceActivate: boolean;
   manualRecallOnly: boolean;
   minTurn?: number;
@@ -312,13 +314,15 @@ export interface ParsedDecorators {
  * Per CCV3 spec, decorator scanning stops at the first non-decorator body line so body lines
  * starting with `@@` are never silently deleted.
  * A `@@@` fallback decorator is ONLY applied if the immediately preceding `@@` decorator was unrecognized.
+ * Original `@@`/`@@@` header lines are preserved in `rawDecorators` for lossless CCV3 round-trip export.
  */
 export function parseV3Decorators(content: string): ParsedDecorators {
-  const lines = content.split("\n");
+  const lines = content.replace(/\r\n?/g, "\n").split("\n");
   const kept: string[] = [];
 
   const result: ParsedDecorators = {
     cleanedContent: "",
+    rawDecorators: [],
     forceActivate: false,
     manualRecallOnly: false,
     stickyPermanent: false,
@@ -419,6 +423,7 @@ export function parseV3Decorators(content: string): ParsedDecorators {
       continue;
     }
 
+    result.rawDecorators.push(trimmed);
     const isFallback = trimmed.startsWith("@@@");
     const body = trimmed.replace(/^@{2,3}/, "").trim();
     const spaceIdx = body.search(/\s+/);
@@ -518,7 +523,7 @@ export function compileLoreBook(
     const title = String(raw.comment ?? raw.name ?? "").trim() || `Entry #${idx + 1}`;
     const rawContent = typeof raw.content === "string" ? raw.content : "";
 
-    // 1. Parse & strip V3 @@ / @@@ decorators first
+    // 1. Parse & strip V3 @@ / @@@ decorators first (preserving rawDecorators for lossless export)
     const dec = parseV3Decorators(rawContent);
 
     // 2. Surgically strip 1.0 frontend HTML/JS shells (unless rawPassthrough)
@@ -594,6 +599,10 @@ export function compileLoreBook(
     const noGraphSpread = preventRecursion || excludeRecursion;
     const graphSecondHopOnly = Boolean(
       raw.delay_until_recursion ?? raw.delayUntilRecursion ?? ext.delay_until_recursion ?? false,
+    );
+
+    const matchPersonaDescription = Boolean(
+      raw.matchPersonaDescription ?? raw.match_persona_description ?? ext.match_persona_description ?? false,
     );
 
     const outletName =
@@ -702,6 +711,8 @@ export function compileLoreBook(
       graphSecondHopOnly,
       outletName,
       staticPrebound,
+      matchPersonaDescription: matchPersonaDescription || undefined,
+      rawDecorators: dec.rawDecorators.length > 0 ? dec.rawDecorators : undefined,
       gate: hasGate ? gate : undefined,
       entities: extractEntryEntities(title, keys),
     });

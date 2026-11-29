@@ -94,6 +94,15 @@ export function detectRuntimeSlop(recentAssistantTexts: string[], ignoreTerms: s
     return { phrases: [], counts: {}, cue: null };
   }
 
+  const matchesIgnoreTerm = (gram: string): boolean => {
+    for (const term of ignoreSet) {
+      if (term.includes(gram) || gram.includes(term)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const turnFreq = new Map<string, number>();
   const totalFreq = new Map<string, number>();
 
@@ -110,14 +119,7 @@ export function detectRuntimeSlop(recentAssistantTexts: string[], ignoreTerms: s
           if (CJK_BOUNDARY_PARTICLES.has(gram[0]!) || CJK_BOUNDARY_PARTICLES.has(gram[len - 1]!)) {
             continue;
           }
-          let isProperNoun = false;
-          for (const term of ignoreSet) {
-            if (term.includes(gram) || gram.includes(term)) {
-              isProperNoun = true;
-              break;
-            }
-          }
-          if (isProperNoun) continue;
+          if (matchesIgnoreTerm(gram)) continue;
           // Skip if more than half the characters are ultra-common particles
           let particleCount = 0;
           for (const ch of gram) {
@@ -131,7 +133,7 @@ export function detectRuntimeSlop(recentAssistantTexts: string[], ignoreTerms: s
       }
     }
 
-    // 2. English 2-3 word phrases
+    // 2. English 2-3 word phrases (also respects ignoreSet proper nouns!)
     const lower = text.toLowerCase();
     const enSegments = lower.split(/[^a-z'\s]+/);
     for (const seg of enSegments) {
@@ -145,6 +147,7 @@ export function detectRuntimeSlop(recentAssistantTexts: string[], ignoreTerms: s
           }
           if (slice.every((w) => EN_STOPWORDS.has(w))) continue;
           const gram = slice.join(" ");
+          if (matchesIgnoreTerm(gram)) continue;
           totalFreq.set(gram, (totalFreq.get(gram) ?? 0) + 1);
           seenInTurn.add(gram);
         }
@@ -198,6 +201,7 @@ export function detectRuntimeSlop(recentAssistantTexts: string[], ignoreTerms: s
 
 /**
  * Compute real narrative health across recent assistant replies and world-state delta.
+ * Strictly pure: never mutates `state`.
  */
 export function evaluateNarrativeHealth(
   state: SessionRpState,
@@ -232,7 +236,7 @@ export function evaluateNarrativeHealth(
   // 2. Real plot-stagnation detection: NEVER false-alarm when prose is fresh & moving forward!
   // Only warn when BOTH state is unchanged AND prose overlap is rising (>=0.30 for >=6 turns), OR >=10 turns with zero state shift.
   const isPlotDriven = state.archetype !== "companion" && state.archetype !== "slice-of-life";
-  const isTrulyStagnant = stagnantTurns >= 5;
+  const isTrulyStagnant = (stagnantTurns >= 6 && repetitionScore >= 0.30) || stagnantTurns >= 10;
   const antiStagnationCue =
     state.settlementMode !== "off" && isPlotDriven && state.pacingMode !== "relaxed" && state.turn >= 4 && isTrulyStagnant
       ? `Anti-stagnation cue: ${stagnantTurns} turns have elapsed with no concrete world shift. Surface an organic complication, subtle clue, NPC initiative, or consequence tied to the current scene objective.`
@@ -246,7 +250,6 @@ export function evaluateNarrativeHealth(
     ...(state.currentPersona?.name ? [state.currentPersona.name] : []),
   ];
   const runtimeSlop = detectRuntimeSlop(recentAssistant, combinedIgnore);
-  state.slopCounts = { ...runtimeSlop.counts };
 
   const status: NarrativeHealthReport["status"] = antiRepetitionCue
     ? "repeating"

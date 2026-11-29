@@ -219,7 +219,7 @@ test("Zone 3 applies List-First Epistemic Boundaries and NARRA-Gym anti-stagnati
   const state = createInitialRpState();
   state.active = true;
   state.archetype = "mystery";
-  state.turn = 5;
+  state.turn = 10;
   state.presentNpcs = ["管家"];
   applyRpTx(state, {
     kind: "fact_add",
@@ -233,7 +233,7 @@ test("Zone 3 applies List-First Epistemic Boundaries and NARRA-Gym anti-stagnati
     },
   });
 
-  // Genuine stagnation: state.turn=5 and lastMeaningfulProgressTurn=0 (stagnantTurns=5 >= 4)
+  // Genuine stagnation: state.turn=10 and lastMeaningfulProgressTurn=0 (stagnantTurns=10 >= 10)
   state.lastMeaningfulProgressTurn = 0;
   const mysteryHealth = evaluateNarrativeHealth(state, []);
   const z3Mystery = buildZone3TransientTail({

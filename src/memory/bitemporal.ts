@@ -135,7 +135,8 @@ export function selectFactsForZone3(
 
 /**
  * Detect high-overlap older active facts contradicted by a newly committed statement
- * (e.g. same core entity + numeric/revision cue like "实为/改为/其实/已死/不再/并非").
+ * (handles both explicit revision cues and natural narrative state transitions like death,
+ * relocation, betrayal, capture, recovery, loss/destruction, and title/status changes).
  */
 export function findSupersededFactsForStatement(
   state: SessionRpState,
@@ -143,7 +144,8 @@ export function findSupersededFactsForStatement(
   newEntities: string[],
   registry?: EntityRegistry,
 ): BiTemporalFact[] {
-  const revisionCue = /(?:实为|其实是|实际上|改为|已改|并非|不再|其实有|共有|已经死|已死|已毁|真相|修正|推翻|actually|now\s+is|no\s+longer)/i;
+  const revisionCue =
+    /(?:实为|其实是|实际上|改为|已改|并非|不再|其实有|共有|已经死|已死|已毁|真相|修正|推翻|战死|阵亡|身亡|去世|搬到|搬离|离开|迁往|分手|和离|结婚|成亲|辞职|叛变|背叛|失踪|被捕|入狱|痊愈|康复|遗失|丢失|损毁|破碎|成为|继任|卸任|actually|now\s+is|no\s+longer|moved\s+to|\bleft\b|\bdied\b|\bkilled\b|\bdestroyed\b|\bbecame\b|\blost\b|\bbroken\b|\bbetrayed\b|\bcaptured\b|\bmarried\b|\bbroke\s+up\b)/i;
   if (!revisionCue.test(newStatement)) return [];
 
   const newTokens = extractMatchTokens(newStatement);

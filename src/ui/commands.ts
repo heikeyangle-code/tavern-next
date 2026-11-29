@@ -4,7 +4,9 @@
  */
 
 import type { PiExtensionAPI, PiExtensionContext } from "../types.js";
-import { listAllCardSummaries, listPresetIds } from "../storage/workspace-store.js";
+import { listAllCardSummaries, listPresetIds, loadPersonas } from "../storage/workspace-store.js";
+import { openPersonaHub } from "./persona-hub.js";
+import { RP_SHORTCUT_LIST } from "./shortcuts.js";
 import {
   type RpRuntimeHandle,
   actionAnalyzeCard,
@@ -112,7 +114,7 @@ const SUBCOMMANDS: Array<{ value: string; description: string }> = [
   { value: "hud", description: "切换 HUD 显示模式 (minimal / full / off)" },
   { value: "mode", description: "切换后台结算模式 (tool-assisted / sidecar-light / off)" },
   { value: "raw", description: "切换原味直通模式（跳过酒馆前端壳剥离）" },
-  { value: "keys", description: "查看 9 项核心 RP 快捷键速查表" },
+  { value: "keys", description: `查看 ${RP_SHORTCUT_LIST.length} 项核心 RP 快捷键速查表` },
   { value: "exit", description: "彻底退出当前会话 RP 模式" },
 ];
 
@@ -131,7 +133,7 @@ export function makeDashboardRuntime(rt: RpRuntimeHandle): DashboardRuntime {
     summarizeOldFloors: (ctx) => actionSummarizeOldFloors(rt, ctx, ""),
     generateLoreEntry: (ctx) => actionGenerateLoreEntry(rt, ctx, ""),
     analyzeCard: (ctx) => actionAnalyzeCard(rt, ctx),
-    switchPersona: (ctx) => actionPersona(rt, ctx, ""),
+    switchPersona: (ctx) => openPersonaHub(rt, ctx),
     manageCast: (ctx) => actionManageCast(rt, ctx, ""),
     quickRoll: (ctx) => actionManualRoll(rt, ctx, ""),
     openXRay: (ctx) => actionXRay(rt, ctx),
@@ -240,9 +242,18 @@ export async function openRpMenu(rt: RpRuntimeHandle, ctx: PiExtensionContext): 
 }
 
 export function registerRpCommands(pi: PiExtensionAPI, rt: RpRuntimeHandle): void {
+  let activeCwd = process.cwd();
+  const resolveWorkspaceCwd = (): string => {
+    const worldDir = rt.getState().worldDir;
+    if (worldDir && worldDir.endsWith("/.pi/rp")) {
+      return worldDir.slice(0, -"/.pi/rp".length);
+    }
+    return activeCwd;
+  };
   pi.registerCommand("rp", {
     description: "角色扮演引擎控制台（仅当前会话生效，输入 /rp 打开菜单）",
     getArgumentCompletions(prefix: string) {
+      const cwd = resolveWorkspaceCwd();
       const lower = prefix.trimStart().toLowerCase();
       if (!lower.includes(" ")) {
         return SUBCOMMANDS.filter((c) => c.value.startsWith(lower)).map((c) => ({
@@ -259,13 +270,13 @@ export function registerRpCommands(pi: PiExtensionAPI, rt: RpRuntimeHandle): voi
           .map((m) => ({ value: `panel ${m}`, label: m, description: "打开桌面终端浮窗面板" }));
       }
       if (sub === "load") {
-        const cards = getCachedCardSummaries(process.cwd());
+        const cards = getCachedCardSummaries(cwd);
         return cards
           .filter((c) => c.slug.toLowerCase().includes(rest) || c.name.toLowerCase().includes(rest))
           .map((c) => ({ value: `load ${c.slug}`, label: c.name, description: `${c.source} · ${c.specOrigin}` }));
       }
       if (sub === "preset") {
-        const ids = ["off", ...listPresetIds(process.cwd())];
+        const ids = ["off", ...listPresetIds(cwd)];
         return ids.filter((id) => id.toLowerCase().includes(rest)).map((id) => ({ value: `preset ${id}`, label: id }));
       }
       if (sub === "hud") {
@@ -288,9 +299,16 @@ export function registerRpCommands(pi: PiExtensionAPI, rt: RpRuntimeHandle): voi
           .filter((m) => m.startsWith(rest))
           .map((m) => ({ value: `monologue ${m}`, label: m }));
       }
+      if (sub === "persona") {
+        const personas = loadPersonas(cwd);
+        return personas
+          .filter((p) => p.name.toLowerCase().includes(rest) || p.id.toLowerCase().includes(rest))
+          .map((p) => ({ value: `persona ${p.name}`, label: p.name, description: p.title || p.description.slice(0, 32) }));
+      }
       return null;
     },
     async handler(args: string, ctx: PiExtensionContext) {
+      if (ctx?.cwd) activeCwd = ctx.cwd;
       const trimmed = args.trim();
       if (!trimmed) {
         await openRpMenu(rt, ctx);
@@ -434,7 +452,11 @@ export function registerRpCommands(pi: PiExtensionAPI, rt: RpRuntimeHandle): voi
           await actionOoc(rt, ctx, rest);
           return;
         case "persona":
-          await actionPersona(rt, ctx, rest);
+          if (!rest) {
+            await openPersonaHub(rt, ctx);
+          } else {
+            await actionPersona(rt, ctx, rest);
+          }
           return;
         case "greet":
           await actionGreeting(rt, ctx);

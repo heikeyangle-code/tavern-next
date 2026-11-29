@@ -47,6 +47,12 @@ import {
 } from "../engine/temporal.js";
 import { computeMessageFingerprint } from "../engine/state-replay.js";
 import { getActiveFacts } from "../memory/bitemporal.js";
+import { buildEntityRegistry } from "../memory/entity-registry.js";
+import {
+  buildEpistemicProjection,
+  formatEpistemicProjection,
+  type SceneRegister,
+} from "../context/epistemic-projection.js";
 import {
   canCompleteWithRegistry,
   completeWithRegistry,
@@ -228,13 +234,29 @@ async function pickGreeting(ctx: PiExtensionContext, card: CompiledCard, quickDe
   return idx >= 0 ? idx : undefined;
 }
 
-async function pickOrCreatePersona(ctx: PiExtensionContext, current: PersonaProfile): Promise<PersonaProfile | undefined> {
+function resolvePreferredPersona(
+  saved: PersonaProfile[],
+  current: PersonaProfile,
+  lastPersonaId?: string,
+  cardSlug?: string,
+): PersonaProfile {
+  return (
+    (cardSlug ? saved.find((p) => p.boundCardSlugs?.includes(cardSlug)) : undefined) ??
+    saved.find((p) => p.isDefault) ??
+    saved.find((p) => p.id === lastPersonaId) ??
+    (current.id !== "default" ? current : saved[0]) ??
+    current
+  );
+}
+
+async function pickOrCreatePersona(
+  ctx: PiExtensionContext,
+  current: PersonaProfile,
+  cardSlug?: string,
+): Promise<PersonaProfile | undefined> {
   const saved = loadPersonas(ctx.cwd);
   const prefs = loadUiPrefs();
-  const preferred =
-    saved.find((p) => p.id === prefs.lastPersonaId) ??
-    (current.id !== "default" ? current : saved[0]) ??
-    current;
+  const preferred = resolvePreferredPersona(saved, current, prefs.lastPersonaId, cardSlug);
 
   const others = saved.filter((p) => p.id !== preferred.id);
   const options = [
@@ -535,6 +557,54 @@ export async function bindCardToCurrentSession(
   // Hydrate full 7-dimension WorldProfile + multi-actor/category-routed variables in <2ms!
   hydrateWorldProfileAndVariables(rt, card, "salvaged");
 
+  // Hydrate Persona v2 fields (defaultAttire/appearance -> physicalState, startingItems -> inventory, secrets -> private facts)
+  const activePersona = persona ?? rt.getState().currentPersona;
+  if (activePersona) {
+    const attireParts = [activePersona.defaultAttire?.trim(), activePersona.appearance?.trim()].filter(Boolean);
+    if (attireParts.length > 0 && !rt.getState().physicalState["player"]) {
+      rt.commitTx({
+        kind: "physical_patch",
+        snapshot: {
+          actorId: "player",
+          attire: attireParts.join(" · "),
+          updatedTurn: rt.getState().turn,
+        },
+        reason: "persona_init",
+      });
+    }
+    for (const itemSpec of activePersona.startingItems ?? []) {
+      const qty = Math.max(0, Math.trunc(itemSpec.qty || 0));
+      if (itemSpec.item?.trim() && qty > 0 && !rt.getState().inventory["player"]?.[itemSpec.item.trim()]) {
+        rt.commitTx({
+          kind: "inventory_patch",
+          actorId: "player",
+          item: itemSpec.item.trim(),
+          delta: qty,
+          note: itemSpec.note?.trim() || "persona_init",
+        });
+      }
+    }
+    (activePersona.secrets ?? []).forEach((secret, idx) => {
+      const cleanSecret = secret?.trim();
+      if (!cleanSecret) return;
+      const factId = `persona_secret_${activePersona.id}_${idx}`;
+      if (!rt.getState().facts.has(factId)) {
+        rt.commitTx({
+          kind: "fact_add",
+          fact: {
+            id: factId,
+            statement: cleanSecret,
+            entities: ["player", activePersona.name].filter(Boolean),
+            validFromTurn: 0,
+            validUntilTurn: null,
+            ingestedAtTurn: rt.getState().turn,
+            witnessIds: ["player"],
+          },
+        });
+      }
+    });
+  }
+
   rt.reloadRuntime(ctx);
   rt.activateRpTools();
   rt.refreshHud(ctx);
@@ -751,7 +821,7 @@ export async function actionImportFile(rt: RpRuntimeHandle, ctx: PiExtensionCont
   const runAnalyzeFirst = nextPick.startsWith("✨");
   const greetingIndex = await pickGreeting(ctx, card);
   if (greetingIndex === undefined) return;
-  const persona = await pickOrCreatePersona(ctx, rt.getState().currentPersona);
+  const persona = await pickOrCreatePersona(ctx, rt.getState().currentPersona, card.slug);
   if (!persona) return;
   await bindCardToCurrentSession(rt, ctx, {
     card,
@@ -816,10 +886,12 @@ export async function actionLoadCard(rt: RpRuntimeHandle, ctx: PiExtensionContex
   const presets = listPresetIds(ctx.cwd);
   const prefs = loadUiPrefs();
   const savedPersonas = loadPersonas(ctx.cwd);
-  const defaultPersona =
-    savedPersonas.find((p) => p.id === prefs.lastPersonaId) ??
-    (rt.getState().currentPersona.id !== "default" ? rt.getState().currentPersona : savedPersonas[0]) ??
-    rt.getState().currentPersona;
+  const defaultPersona = resolvePreferredPersona(
+    savedPersonas,
+    rt.getState().currentPersona,
+    prefs.lastPersonaId,
+    card.slug,
+  );
 
   const startStyle = await ctx.ui.select(`🎭 准备进入「${card.identity.name}」`, [
     `⚡ 立即开局（人设：${defaultPersona.name} · 首条开场白）`,
@@ -841,7 +913,7 @@ export async function actionLoadCard(rt: RpRuntimeHandle, ctx: PiExtensionContex
 
   const greetingIndex = await pickGreeting(ctx, card);
   if (greetingIndex === undefined) return;
-  const persona = await pickOrCreatePersona(ctx, rt.getState().currentPersona);
+  const persona = await pickOrCreatePersona(ctx, rt.getState().currentPersona, card.slug);
   if (!persona) return;
   let presetId: string | undefined;
   if (presets.length > 0) {
@@ -903,17 +975,38 @@ export async function actionIdeas(rt: RpRuntimeHandle, ctx: PiExtensionContext):
     return;
   }
 
-  // Zero-pollution interactive Bottom Sheet picker (generates directly-sendable replies via isolated call!)
+  // Zero-pollution interactive Bottom Sheet picker (strictly zero-spoiler PCView + register-adaptive!)
+  const registry = buildEntityRegistry({ card, extraCastCards: rt.getExtraCastCards(), state });
+  const recentForIdeas = collectRecentDialogueLines(ctx, state, 6);
+  const pcView = buildEpistemicProjection({
+    state,
+    card,
+    mode: "pc",
+    registry,
+    recentText: recentForIdeas.join("\n"),
+  });
+  const registerHintMap: Record<SceneRegister, string> = {
+    intimate_banter: "Scene register is intimate_banter: craft 3 emotionally distinct conversational/gesture beats (no artificial tactical/combat tropes).",
+    tactical_crisis: "Scene register is tactical_crisis: craft 3 high-stakes decisive options contrasting Blades-style Position/Effect leverage (press, reposition/item, or de-escalate).",
+    investigation: "Scene register is investigation: craft 3 grounded investigative probes based strictly on PC-known clues or observable details.",
+    court_intrigue: "Scene register is court_intrigue: craft 3 sharp social/political plays contrasting leverage, concession, and veiled probing.",
+    exploration: "Scene register is exploration: craft 3 concrete spatial/world interactions (route, scouting/tool use, or engaging surroundings/locals).",
+  };
   if (canCompleteWithRegistry(ctx)) {
-    const recent = collectRecentDialogueLines(ctx, state, 6);
+    const povRule =
+      state.narrativePov === "third"
+        ? `Write in third person for "${state.currentPersona.name}".`
+        : `Write from "${state.currentPersona.name}"'s perspective ready to send as a player turn.`;
     const systemPrompt =
-      `Generate 3 distinct, concrete, directly-sendable first-person player replies for an interactive roleplay. ` +
-      `Player persona: "${state.currentPersona.name}". Match the story's language and tone strictly. ` +
-      `Return ONLY strict JSON array: [{"tag":"主动/破局","text":"..."},{"tag":"观察/试探","text":"..."},{"tag":"对话/情绪","text":"..."}]. Each text should be 1-3 natural sentences ready to send as-is.`;
+      `Generate 3 distinct, concrete, directly-sendable player replies for an interactive roleplay. ` +
+      `${povRule} ${registerHintMap[pcView.register]} ` +
+      `Ground at least 1 option in the player's actual inventory, skills, active commitments, physical state, or observable NPC demeanor when relevant. ` +
+      `Strictly obey epistemic boundaries: use ONLY PC-known facts below; NEVER invent items or reference secrets the player does not know. ` +
+      `Match the story's language and tone strictly. Choose 3 concise, situation-authentic tags in the story's language (do NOT reuse generic fixed categories). ` +
+      `Return ONLY strict JSON array: [{"tag":"...","text":"..."},{"tag":"...","text":"..."},{"tag":"...","text":"..."}]. Each text should be 1-3 natural sentences ready to send as-is.`;
     const userPrompt =
-      `Scene: ${[state.era, state.worldTimeLabel, state.location].filter(Boolean).join(" · ") || "unset"}\n` +
-      (state.sceneObjective ? `Objective: ${state.sceneObjective}\n` : "") +
-      (recent.length ? `Recent dialogue:\n${recent.join("\n")}\n` : "") +
+      `${formatEpistemicProjection(pcView)}\n\n` +
+      (recentForIdeas.length ? `Recent dialogue:\n${recentForIdeas.join("\n")}\n\n` : "") +
       `Output JSON array now:`;
 
     const task = beginGuardedLlmTask(rt, ctx, "正在构思 3 个行动建议…");
@@ -971,7 +1064,7 @@ export async function actionIdeas(rt: RpRuntimeHandle, ctx: PiExtensionContext):
     {
       customType: "rp:ooc",
       content:
-        "[OOC Request] Please suggest 3 distinct, in-character action or dialogue choices the player could take right now (1 proactive, 1 observant/tactical, 1 conversational). Keep each concise (1-2 sentences) and do NOT advance the scene.",
+        `[OOC Request] Please suggest 3 genuinely distinct, in-character replies the player could take right now (register=${pcView.register}; ground options in visible scene/inventory/commitments with zero unwitnessed spoilers). Keep each concise (1-2 sentences) and do NOT advance the scene.`, 
       display: true,
       details: { kind: "ideas" },
     },
@@ -1719,7 +1812,7 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
       .slice(0, 4)
       .map((ag) => `${ag.actorId}: ${ag.goal}${ag.currentActivity ? ` (${ag.currentActivity})` : ""}`);
     const recentFacts = getActiveFacts(state)
-      .slice(-6)
+      .slice(0, 6)
       .map((f) => f.statement);
 
     const continuityDirective = buildContinuityDirective(continuityMode, parsedSpan.years, lifespanProfile);
@@ -2379,7 +2472,7 @@ export async function actionRecap(rt: RpRuntimeHandle, ctx: PiExtensionContext):
     lines.push(`进行时钟：${activeClocks.map((c) => `${c.label} (${c.value}/${c.max})`).join(" · ")}`);
   }
 
-  const facts = getActiveFacts(state).slice(-5).reverse();
+  const facts = getActiveFacts(state).slice(0, 5);
   if (facts.length > 0) {
     lines.push("", "【近期有效事实】");
     for (const f of facts) {
@@ -2469,15 +2562,47 @@ export async function actionImpersonate(rt: RpRuntimeHandle, ctx: PiExtensionCon
   }
 
   const recent = collectRecentDialogueLines(ctx, state, 6);
+  const registry = buildEntityRegistry({ card, extraCastCards: rt.getExtraCastCards(), state });
+  const pcView = buildEpistemicProjection({
+    state,
+    card,
+    mode: "pc",
+    registry,
+    recentText: recent.join("\n"),
+  });
+  const presetImpRaw = rt.getPreset()?.utilityPrompts.impersonation?.trim();
+  const presetImp = presetImpRaw
+    ? evaluateMacros(presetImpRaw, {
+        charName: card.identity.nickname || card.identity.name,
+        userName: state.currentPersona.name,
+        personaDescription: state.currentPersona.description,
+      }).trim()
+    : "";
+  const povRule =
+    state.narrativePov === "third"
+      ? `Write in third person for "${state.currentPersona.name}".`
+      : `Write strictly from "${state.currentPersona.name}"'s perspective.`;
+  const lenRule =
+    state.responseLength === "concise"
+      ? "Keep it concise (1-2 crisp sentences)."
+      : state.responseLength === "novel"
+        ? "Write a rich, grounded reply (3-6 sentences with concrete sensory action and subtext)."
+        : "Write 2-4 natural sentences.";
   const systemPrompt =
     `You are drafting the player's next in-character reply for an interactive roleplay. ` +
-    `Write strictly from the perspective of player persona "${state.currentPersona.name}"` +
-    `${state.currentPersona.description ? ` (${state.currentPersona.description.slice(0, 200)})` : ""}. ` +
-    `Match the story's language and tone. Output ONLY the player's reply text (2-4 sentences, no meta commentary, no quotes wrapping the whole output).`;
+    `${povRule} ${lenRule} ` +
+    (state.currentPersona.voiceStyle ? `Player voice style: ${state.currentPersona.voiceStyle}. ` : "") +
+    (state.currentPersona.disguise?.active
+      ? `The player is currently maintaining disguise "${state.currentPersona.disguise.coverName}" (${state.currentPersona.disguise.coverIdentity}); stay in-cover unless intent says otherwise. `
+      : "") +
+    `Respect the player's actual physical state, inventory, skills, and PC-known facts only (zero unwitnessed spoilers). ` +
+    `STRICT ANTI-GODMODING: NEVER write dialogue, thoughts, or reactions for any NPC — output ONLY the player character's own words, actions, and immediate perception. ` +
+    (presetImp ? `Preset guidance: ${presetImp} ` : "") +
+    `Match the story's language and tone. Output ONLY the player's reply text (no meta commentary, no outer quotes).`;
 
   const userPrompt =
-    `Character: ${card.identity.name}\n` +
-    `Scene: ${[state.era, state.worldTimeLabel, state.location].filter(Boolean).join(" · ") || "(unset)"}\n` +
+    `Primary character: ${card.identity.name}\n` +
+    `${formatEpistemicProjection(pcView)}\n\n` +
     (recent.length ? `Recent dialogue:\n${recent.join("\n")}\n\n` : "") +
     (hint ? `Player intent hint: ${hint}\n` : "") +
     `Draft the player's next reply now:`;
@@ -2485,7 +2610,8 @@ export async function actionImpersonate(rt: RpRuntimeHandle, ctx: PiExtensionCon
   const task = beginGuardedLlmTask(rt, ctx, "正在以你的视角起草回复…");
   let draft = "";
   try {
-    draft = (await completeWithRegistry(ctx, ctx.model, { systemPrompt, userPrompt, maxTokens: 320, signal: task.signal })).trim();
+    const impMaxTokens = state.responseLength === "novel" ? 600 : 420;
+    draft = (await completeWithRegistry(ctx, ctx.model, { systemPrompt, userPrompt, maxTokens: impMaxTokens, signal: task.signal })).trim();
   } catch (err) {
     ctx.ui.notify(`代写失败：${(err as Error).message}`, "error");
     return;
@@ -2524,88 +2650,83 @@ export async function actionSidePrompt(rt: RpRuntimeHandle, ctx: PiExtensionCont
   }
 
   let question = argsText.trim();
+  let mode: "pc" | "director" = "pc";
+  const directorPrefixRe = /^(?:导演|剧透|上帝视角|director|spoiler)\s*[:：]\s*/i;
+  if (directorPrefixRe.test(question)) {
+    mode = "director";
+    question = question.replace(directorPrefixRe, "").trim();
+  }
+
   if (!question) {
-    const quick = await ctx.ui.select("💭 零污染场外提问（不进对话历史，不推进剧情）", [
-      "✏️ 输入自定义问题",
-      "🔍 透视角色此刻的真实心理与潜台词",
-      "🧩 梳理目前已出现的线索与未解悬念",
-      "💡 给接下来的剧情构思 3 个不同走向",
+    const quick = await ctx.ui.select("💭 零污染场外提问（默认无剧透 PCView；带「导演:」看全知视角）", [
+      "✏️ 输入自定义问题（无剧透视角 · 默认）",
+      "🎬 输入导演全知问题（含隐藏伏笔/NPC暗线/盲区）",
+      "🧩 梳理主角目前已知线索与承诺（无剧透）",
+      "🔍 [导演视角] 透视角色此刻的真实心理与潜台词",
+      "💡 [导演视角] 给接下来的剧情构思 3 个不同走向",
       "✕ 取消",
     ]);
     if (!quick || quick.startsWith("✕")) return;
     if (quick.startsWith("✏️")) {
-      const entered = (await ctx.ui.input("输入你想问 AI 的场外问题", ""))?.trim();
+      const entered = (await ctx.ui.input("输入你想问 AI 的场外问题（无剧透）", ""))?.trim();
+      if (!entered) return;
+      if (directorPrefixRe.test(entered)) {
+        mode = "director";
+        question = entered.replace(directorPrefixRe, "").trim();
+      } else {
+        question = entered;
+      }
+    } else if (quick.startsWith("🎬")) {
+      mode = "director";
+      const entered = (await ctx.ui.input("输入导演/上帝视角问题（可查看隐藏秘密与暗线）", ""))?.trim();
       if (!entered) return;
       question = entered;
     } else {
-      question = quick.replace(/^[^\s]+\s+/, "");
+      if (quick.includes("[导演视角]")) mode = "director";
+      question = quick.replace(/^[^\s]+\s+(?:\[导演视角\]\s*)?/, "");
     }
   }
 
   const recent = collectRecentDialogueLines(ctx, state, 10);
-  const activeFacts = getActiveFacts(state)
-    .slice(-14)
-    .map((f) => {
-      const vis = f.witnessIds === "public" ? "公开" : `仅:${f.witnessIds.join(",")}`;
-      return `- [T${f.validFromTurn}|${vis}] ${f.statement}`;
-    });
-  const activeFlags = Object.entries(state.flags).filter(([, v]) => Boolean(v)).map(([k]) => k);
-  const cfsmList: string[] = [];
-  for (const [actor, axes] of Object.entries(state.cfsmStates)) {
-    for (const [axis, rec] of Object.entries(axes)) cfsmList.push(`${actor}.${axis}=${rec.state}`);
-  }
-  const statList: string[] = [];
-  for (const [actor, rec] of Object.entries(state.stats)) {
-    for (const [k, v] of Object.entries(rec)) statList.push(`${actor}.${k}=${String(v)}`);
-  }
-  const clockList = Object.values(state.clocks).map((c) => `${c.label}:${c.value}/${c.max}${c.completed ? "(完成)" : ""}`);
-  const physList = Object.values(state.physicalState).map(
-    (ps) => `- ${ps.actorId}: ${[ps.attire, ps.condition, ps.holding, ps.position].filter(Boolean).join(" | ")}`,
-  );
-  const beliefList = state.beliefs
-    .slice(-8)
-    .map((b) => `- [T${b.turn}] ${b.actorId}→${b.target}: ${b.belief}${b.subjectiveInsight ? ` (潜台词:${b.subjectiveInsight})` : ""}`);
-  const hookList = Array.from(state.foresights.values())
-    .filter((h) => h.status === "open")
-    .slice(0, 8)
-    .map((h) => `- ${h.summary}${h.triggerHint ? ` (线索:${h.triggerHint})` : ""}`);
+  const registry = buildEntityRegistry({ card, extraCastCards: rt.getExtraCastCards(), state });
+  const projection = buildEpistemicProjection({
+    state,
+    card,
+    mode,
+    registry,
+    recentText: recent.join("\n"),
+  });
   const memBookList = Array.from(state.memoryBooks.values())
     .filter((b) => b.enabled)
     .slice(-5)
     .map((b) => `- [${b.title} T${b.turnRange[0]}-${b.turnRange[1]}] ${b.summary.slice(0, 180)}`);
-  const agendaList = Object.values(state.npcAgendas).map(
-    (a) => `- ${a.actorId}${typeof a.etaTurns === "number" ? `(剩${a.etaTurns}轮)` : ""}: ${a.currentActivity} (目的:${a.goal})`,
-  );
-  const bondList = Object.values(state.pairBonds).map((b) => `- ${b.actorA}↔${b.actorB}: ${b.stance} (${b.tension}) ${b.note}`);
+
+  const uiMap =
+    `Extension UI map (if the user asks how to manage or edit anything): ` +
+    `世界面板(/rp panel) has 5 sections + 11快捷胶囊(顶栏快捷操作): ` +
+    `1.任务与剧情(当前目标/地点/时间/路线/时钟/剧情卡Storylets/因果回响/势力声望与热度/遭遇战/幕间推演/镜头聚焦/幕后插叙), ` +
+    `2.人物与背包(玩家马甲中心含伪装与技能/在场与共演人物档案:心态CFSM/数值/物理外貌站位/口癖底线/背包/日程/契约承诺/关系网), ` +
+    `3.记忆与设定(世界书/卡体知识库/记忆书章节/双时态事实与盲区/信念/伏笔/上下文置顶与静音/前情提要/隐藏恢复楼层/导出小说至rp-exports), ` +
+    `4.导演与文风(节奏/篇幅与视角/CYOA选项开关/反套话禁词表/防抢戏守卫/内心独白/局部改写/导演指令/快捷回复), ` +
+    `5.会话、存档与系统(AI深度建档/便携世界存档导入导出/世界书Token预算/酒馆预设/Sidecar与语义向量Embedding/X-Ray透视/撤销变更).`;
 
   const systemPrompt =
-    `You are an omniscient out-of-character (OOC) story & engine copilot for the user playing "${card.identity.name}" inside tavern-next (Pi RP extension). ` +
-    `You have the COMPLETE live world state, memory ledger, beliefs, foresights, agendas, and extension feature map below. ` +
-    `Answer the user's question directly, accurately, and concisely in the user's language. Do NOT write roleplay prose. ` +
-    `Extension UI map (if the user asks how to manage or edit anything): ` +
-    `世界面板(/rp panel) has 5 sections: 1.本局动态(近期变更/一键撤销/标记/事实/信念/伏笔/物理与空间), 2.场景与世界(地点/时间/目标/标记/时钟/剧情卡/幕间推演/镜头聚焦/幕后插叙), ` +
-    `3.人物与关系(按角色一站式档案:心态/数值/外貌伤势站位/口癖底线/看法/背包/日程 + 关系网/马甲/共演), ` +
-    `4.记忆、伏笔与世界书(世界书/记忆书/秘密盲区/信念/事实/伏笔/前情提要/隐藏恢复楼层/导出小说至rp-exports), ` +
-    `5.导演台与设置(节奏/篇幅视角/禁词表/局部改写/导演指令/内心独白/快捷回复/AI建档/高级设置含Sidecar与语义向量Embedding).`;
+    mode === "director"
+      ? `You are an omniscient out-of-character (OOC) Director & engine copilot for the user playing "${card.identity.name}" inside tavern-next (Pi RP extension). ` +
+        `You have the COMPLETE DirectorView live world state (including hidden facts, blind spots, agendas, pair bonds, factions, CFSM ladders, voice anchors, foresights, consequences, working context pins/mutes). ` +
+        `Answer directly, accurately, and concisely in the user's language. Do NOT write roleplay prose. ${uiMap}`
+      : `You are a ZERO-SPOILER out-of-character (OOC) story & engine copilot for the user playing "${card.identity.name}" inside tavern-next (Pi RP extension). ` +
+        `You are operating in strict PCView mode: answer ONLY using facts, items, commitments, and observations known to the player character below. NEVER spoil hidden GM secrets, off-screen NPC agendas, or unwitnessed plot twists (if the user wants spoilers, tell them they can prefix their question with "导演:"). ` +
+        `Answer directly, accurately, and concisely in the user's language. Do NOT write roleplay prose. ${uiMap}`;
 
   const userPrompt = [
-    `Character core: ${card.identity.name} — ${card.frozen.description.slice(0, 1000)}`,
-    card.frozen.personality ? `Personality: ${card.frozen.personality.slice(0, 400)}` : null,
-    `Live world state: ${[state.era, state.worldTimeLabel, state.location, `Turn ${state.turn}`].filter(Boolean).join(" · ")} | Present: ${state.presentNpcs.join(", ") || "none"} | Player: ${state.currentPersona.name}`,
-    state.sceneObjective ? `Scene objective: ${state.sceneObjective}` : null,
-    activeFlags.length ? `Active Flags: ${activeFlags.join(", ")}` : null,
-    cfsmList.length ? `Character CFSM: ${cfsmList.join(" | ")}` : null,
-    statList.length ? `Stats: ${statList.slice(0, 16).join(" | ")}` : null,
-    clockList.length ? `Clocks: ${clockList.join(" | ")}` : null,
-    physList.length ? `Physical state:\n${physList.join("\n")}${state.spatialNotes ? `\nSpace: ${state.spatialNotes}` : ""}` : null,
+    mode === "director"
+      ? `Character core: ${card.identity.name} — ${card.frozen.description.slice(0, 1000)}${card.frozen.personality ? `\nPersonality: ${card.frozen.personality.slice(0, 400)}` : ""}`
+      : `Current story card: ${card.identity.name}`,
+    formatEpistemicProjection(projection),
     memBookList.length ? `Archived Memory Books:\n${memBookList.join("\n")}` : null,
-    activeFacts.length ? `Established Facts & Secrets:\n${activeFacts.join("\n")}` : null,
-    beliefList.length ? `Character Beliefs:\n${beliefList.join("\n")}` : null,
-    hookList.length ? `Open Foresights:\n${hookList.join("\n")}` : null,
-    agendaList.length ? `Off-screen NPC Agendas:\n${agendaList.join("\n")}` : null,
-    bondList.length ? `NPC Pair Bonds:\n${bondList.join("\n")}` : null,
     recent.length ? `Recent dialogue:\n${recent.join("\n")}` : null,
-    `User's OOC question: ${question}`,
+    `User's OOC question (${mode === "director" ? "DirectorView" : "Zero-Spoiler PCView"}): ${question}`,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -2817,16 +2938,45 @@ export async function actionGenerateLoreEntry(
     subject = entered;
   }
 
+  const subjLower = subject.toLowerCase();
+  const existingEntry = card.loreBook.entries.find(
+    (e) =>
+      e.title.trim().toLowerCase() === subjLower ||
+      e.keys.some((k) => k.trim().toLowerCase() === subjLower),
+  );
+  let replaceExisting = false;
+  if (existingEntry) {
+    const dupChoice = await ctx.ui.select(
+      `⚠️ 世界书中已存在「${existingEntry.title}」`,
+      [
+        "🔄 结合最新剧情更新该现有条目",
+        "➕ 仍作为独立新条目收录",
+        "✕ 取消",
+      ],
+    );
+    if (!dupChoice || dupChoice.startsWith("✕")) return;
+    replaceExisting = dupChoice.startsWith("🔄");
+  }
+
   const recent = collectRecentDialogueLines(ctx, state, 10);
+  const relevantFacts = getActiveFacts(state)
+    .filter((f) => f.statement.toLowerCase().includes(subjLower) || f.entities.some((e) => e.toLowerCase().includes(subjLower)))
+    .slice(0, 6);
+  const newestFacts = relevantFacts.length > 0 ? relevantFacts : getActiveFacts(state).slice(0, 6);
+  const factsBlock = newestFacts.map((f) => `- [T${f.validFromTurn}] ${f.statement}`).join("\n");
   const model = resolveSidecarModel(ctx, state.sidecarModel);
   const task = beginGuardedLlmTask(rt, ctx, `正在为「${subject}」生成世界书条目…`);
   let raw = "";
   try {
     raw = await completeWithRegistry(ctx, model, {
       systemPrompt:
-        'Extract a concise World Info (Lorebook) entry for the requested subject based on the recent roleplay dialogue. Return ONLY strict JSON: {"title": string, "keys": string[], "content": string}. Keep content factual and under 220 chars.',
-      userPrompt: `Subject: ${subject}\nRecent dialogue:\n${recent.join("\n")}`,
-      maxTokens: 420,
+        'Extract or update a concise World Info (Lorebook) entry for the requested subject based on the recent roleplay dialogue and established facts. Return ONLY strict JSON: {"title": string, "keys": string[], "content": string}. Keep content factual and under 260 chars.',
+      userPrompt:
+        `Subject: ${subject}\n` +
+        (existingEntry ? `Existing lore entry (${existingEntry.title}): ${existingEntry.content.slice(0, 320)}\n` : "") +
+        (factsBlock ? `Relevant established facts (newest first):\n${factsBlock}\n` : "") +
+        `Recent dialogue:\n${recent.join("\n")}`,
+      maxTokens: 480,
       signal: task.signal,
     });
   } catch (err) {
@@ -2883,7 +3033,13 @@ export async function actionGenerateLoreEntry(
   const newEntry: CompiledLoreEntry | undefined = compiledBook.entries[0];
   if (!newEntry) return;
 
-  card.loreBook.entries.push(newEntry);
+  if (replaceExisting && existingEntry) {
+    existingEntry.title = newEntry.title;
+    existingEntry.keys = Array.from(new Set([...existingEntry.keys, ...newEntry.keys]));
+    existingEntry.content = newEntry.content;
+  } else {
+    card.loreBook.entries.push(newEntry);
+  }
   if (state.worldDir) {
     try {
       saveUpdatedCard(state.worldDir, card);
@@ -2980,15 +3136,24 @@ export async function actionQuickReplies(rt: RpRuntimeHandle, ctx: PiExtensionCo
 }
 
 function executeQuickReply(rt: RpRuntimeHandle, ctx: PiExtensionContext, item: QuickReplyItem): void {
+  const state = rt.getState();
+  const card = rt.getCard();
+  const renderedText = evaluateMacros(item.text, {
+    charName: card ? card.identity.nickname || card.identity.name : "",
+    userName: state.currentPersona.name,
+    personaDescription: state.currentPersona.description,
+    worldTime: state.worldTimeLabel,
+    worldDate: `Day ${state.day}`,
+  });
   if (item.mode === "editor") {
-    ctx.ui.setEditorText(item.text);
+    ctx.ui.setEditorText(renderedText);
     ctx.ui.notify(`已预填至输入框：${item.label}`, "info");
     return;
   }
   if (item.mode === "steer") {
     rt.commitTx({
       kind: "note_set",
-      note: { id: `qr_note_${Date.now().toString(36)}`, text: item.text, remainingTurns: 1 },
+      note: { id: `qr_note_${Date.now().toString(36)}`, text: renderedText, remainingTurns: 1 },
     });
     rt.refreshHud(ctx);
     ctx.ui.notify(`已注入 1 轮导演微调：${item.label}`, "info");
@@ -2996,10 +3161,10 @@ function executeQuickReply(rt: RpRuntimeHandle, ctx: PiExtensionContext, item: Q
   }
   if (typeof rt.pi.sendUserMessage === "function") {
     const busy = ctx.isIdle?.() === false;
-    rt.pi.sendUserMessage(item.text, busy ? { deliverAs: "followUp" } : undefined);
+    rt.pi.sendUserMessage(renderedText, busy ? { deliverAs: "followUp" } : undefined);
   } else {
     rt.pi.sendMessage(
-      { customType: "rp:event", content: item.text, display: true, details: { kind: "quick_reply" } },
+      { customType: "rp:event", content: renderedText, display: true, details: { kind: "quick_reply" } },
       { triggerTurn: true },
     );
   }
@@ -3510,7 +3675,7 @@ export async function actionRewriteLast(rt: RpRuntimeHandle, ctx: PiExtensionCon
     return;
   }
 
-  const original = extractMsgPlain(lastTarget.msg).trim();
+  const original = stripInlineDelta(extractMsgPlain(lastTarget.msg)).trim();
   if (!original) {
     ctx.ui.notify("上一条回复内容为空。", "info");
     return;
@@ -3521,7 +3686,7 @@ export async function actionRewriteLast(rt: RpRuntimeHandle, ctx: PiExtensionCon
     const pick = await ctx.ui.select("✂️ 局部定向改写上一条回复", [
       "✏️ 输入具体改写要求（如：保留前两段，只改结尾让她拒绝交易）",
       "🧹 去 AI 味润色（保留全部剧情，去掉翻译腔与陈词滥调）",
-      "📉 精简压缩篇幅（保留关键动作与对白，压到 350 字以内）",
+      "📉 精简压缩篇幅（保留关键动作与对白，节奏更利落）",
       "🔥 增强人物锋芒（让角色更克制、更有防备心与潜台词）",
       "✕ 取消",
     ]);
@@ -3535,6 +3700,54 @@ export async function actionRewriteLast(rt: RpRuntimeHandle, ctx: PiExtensionCon
     }
   }
 
+  // Gather live continuity context (last 2-3 turns, voiceAnchors, bannedPhrases, physicalState, CFSM, DeltaLock)
+  const priorContext = collectRecentDialogueLines(ctx, state, 4).slice(0, -1);
+  const presentLower = new Set(state.presentNpcs.map((n) => n.toLowerCase()));
+  const relevantVoices = Object.values(state.voiceAnchors)
+    .filter((v) => presentLower.size === 0 || presentLower.has(v.actorId.toLowerCase()) || v.actorId === card.identity.name)
+    .slice(0, 3)
+    .map((v) => `- ${v.actorId}: ${v.backbone}${v.speechSamples.length ? ` | voice: ${v.speechSamples.slice(0, 2).join(" / ")}` : ""}${v.tabooBehaviors ? ` | never: ${v.tabooBehaviors}` : ""}`);
+  const relevantCfsm: string[] = [];
+  for (const [actor, axes] of Object.entries(state.cfsmStates)) {
+    if (presentLower.size > 0 && !presentLower.has(actor.toLowerCase()) && actor !== card.identity.name) continue;
+    for (const [axis, rec] of Object.entries(axes)) relevantCfsm.push(`${actor}.${axis}=${rec.state}`);
+  }
+  const relevantPhys = Object.values(state.physicalState)
+    .filter((ps) => presentLower.size === 0 || presentLower.has(ps.actorId.toLowerCase()) || ps.actorId === "player")
+    .slice(0, 5)
+    .map((ps) => `- ${ps.actorId}: ${[ps.attire || ps.outfit, ps.condition, ps.holding, ps.position || ps.posture].filter(Boolean).join(" | ")}`)
+    .filter((l) => !l.endsWith(": "));
+  const deltaLockLines = state.auditLog
+    .filter((a) => a.turn >= Math.max(0, state.turn - 1) && a.summary.trim().length > 0)
+    .slice(-4)
+    .map((a) => `- [T${a.turn}] ${a.summary}`);
+  const povRule =
+    state.narrativePov === "second"
+      ? "Keep second-person POV (你/you)."
+      : state.narrativePov === "third"
+        ? "Keep literary third-person POV."
+        : state.narrativePov === "first_char"
+          ? "Keep character first-person POV."
+          : "";
+  const antiGodmodeRule =
+    state.antiGodmoding !== false
+      ? `NEVER speak, think, or act on behalf of player "${state.currentPersona.name}".`
+      : "";
+
+  const continuityBlock = [
+    `Scene: ${[state.era, state.worldTimeLabel, state.location].filter(Boolean).join(" · ") || "(unset)"} | Present: ${state.presentNpcs.join(", ") || card.identity.name}`,
+    relevantVoices.length ? `Voice & Backbone Anchors:\n${relevantVoices.join("\n")}` : null,
+    relevantCfsm.length ? `Active Character Stances (CFSM): ${relevantCfsm.join(" | ")}` : null,
+    relevantPhys.length ? `Physical Continuity:\n${relevantPhys.join("\n")}` : null,
+    state.bannedPhrases.length ? `Banned Clichés (DO NOT USE): ${state.bannedPhrases.join(" / ")}` : null,
+    deltaLockLines.length
+      ? `DeltaLock (already-committed state outcomes from last turn — preserve unless the user's edit instruction explicitly overrides them):\n${deltaLockLines.join("\n")}`
+      : null,
+    priorContext.length ? `Preceding turns (for continuity):\n${priorContext.join("\n")}` : null,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
   const task = beginGuardedLlmTask(rt, ctx, "正在按要求定向改写上一条回复…");
   let rewritten = "";
   try {
@@ -3543,8 +3756,10 @@ export async function actionRewriteLast(rt: RpRuntimeHandle, ctx: PiExtensionCon
         systemPrompt:
           `You are a skilled fiction editor actively revising a roleplay reply for "${card.identity.name}". ` +
           `You MUST make concrete, clearly noticeable textual revisions that fully satisfy the user's edit request — NEVER return an unchanged copy of the original text. ` +
-          `Keep story continuity and the original language, and output ONLY the revised prose (no meta commentary, no markdown fences).`,
-        userPrompt: `Original reply:\n${original}\n\nMandatory edit instruction (apply visibly and thoroughly):\n${instruction}\n\nOutput the revised reply now:`,
+          `Preserve voice anchors, physical continuity, and DeltaLock outcomes unless the edit instruction explicitly asks to change them. ` +
+          `${povRule} ${antiGodmodeRule} ` +
+          `Keep the original language and output ONLY the revised prose (no meta commentary, no [[RP_DELTA]] blocks, no markdown fences).`,
+        userPrompt: `${continuityBlock}\n\nOriginal reply:\n${original}\n\nMandatory edit instruction (apply visibly and thoroughly):\n${instruction}\n\nOutput the revised reply now:`,
         maxTokens: 4096,
         signal: task.signal,
       })
@@ -3571,11 +3786,28 @@ export async function actionRewriteLast(rt: RpRuntimeHandle, ctx: PiExtensionCon
     return;
   }
 
-  const ok = await ctx.ui.confirm(
-    `确认替换为改写版本？（原 ${original.length} 字 → 改写后 ${rewritten.length} 字，原楼层对模型隐藏）`,
-    rewritten.slice(0, 600) + (rewritten.length > 600 ? "\n…（已截断预览）" : ""),
-  );
-  if (!ok) return;
+  if (typeof ctx.ui.editor === "function") {
+    const reviewPick = await ctx.ui.select(
+      `改写完成（原 ${original.length} 字 → 改写后 ${rewritten.length} 字）：${previewText(rewritten, 48)}`,
+      [
+        "✅ 确认替换为改写版本（原楼层对模型隐藏）",
+        "✏️ 在编辑器中审阅 / 微调后再替换",
+        "✕ 取消",
+      ],
+    );
+    if (!reviewPick || reviewPick.startsWith("✕")) return;
+    if (reviewPick.startsWith("✏️")) {
+      const edited = await ctx.ui.editor("✂️ 审阅/微调改写版本（保存后即替换）", rewritten);
+      if (edited === undefined || !edited.trim()) return;
+      rewritten = stripInlineDelta(edited).trim();
+    }
+  } else {
+    const ok = await ctx.ui.confirm(
+      `确认替换为改写版本？（原 ${original.length} 字 → 改写后 ${rewritten.length} 字，原楼层对模型隐藏）`,
+      rewritten.slice(0, 600) + (rewritten.length > 600 ? "\n…（已截断预览）" : ""),
+    );
+    if (!ok) return;
+  }
   if (!task.isStillValid()) {
     ctx.ui.notify("会话或分支已变更，已放弃替换改写结果。", "warning");
     return;
@@ -3796,18 +4028,30 @@ export async function actionInterlude(rt: RpRuntimeHandle, ctx: PiExtensionConte
   if (!promptTopic) return;
 
   const recent = collectRecentDialogueLines(ctx, state, 8);
-  const facts = getActiveFacts(state).slice(-6).map((f) => `- ${f.statement}`).join("\n");
+  const registry = buildEntityRegistry({ card, extraCastCards: rt.getExtraCastCards(), state });
+  const directorView = buildEpistemicProjection({
+    state,
+    card,
+    mode: "director",
+    registry,
+    recentText: recent.join("\n"),
+  });
+  const newestFacts = getActiveFacts(state, registry)
+    .slice(0, 8)
+    .map((f) => `- [T${f.validFromTurn}] ${f.statement}`)
+    .join("\n");
   const task = beginGuardedLlmTask(rt, ctx, "正在生成幕后插叙…");
   let text = "";
   try {
     text = (
       await completeWithRegistry(ctx, ctx.model, {
         systemPrompt:
-          `Write an engaging, self-contained off-screen interlude / side-scene for "${card.identity.name}". ` +
-          `Stay faithful to established character voices and world tone. Match the story's language. Output ONLY the scene prose (~350-650 chars).`,
+          `Write an engaging, self-contained off-screen interlude / cutaway scene for "${card.identity.name}" using the DirectorView world state below. ` +
+          `Dramatize real off-screen NPC agendas, pair-bond tensions, faction moves, or private character beliefs rather than inventing generic filler. ` +
+          `Stay strictly faithful to voice anchors and world tone. Match the story's language. Output ONLY the scene prose (~350-650字 / ~250-450 words).`,
         userPrompt:
-          `World state: ${[state.era, state.worldTimeLabel, state.location].filter(Boolean).join(" · ")}\n` +
-          (facts ? `Facts:\n${facts}\n\n` : "") +
+          `${formatEpistemicProjection(directorView)}\n\n` +
+          (newestFacts ? `Newest active facts:\n${newestFacts}\n\n` : "") +
           (recent.length ? `Recent main scene:\n${recent.join("\n")}\n\n` : "") +
           `Interlude request: ${promptTopic}`,
         maxTokens: 1100,
@@ -3826,10 +4070,33 @@ export async function actionInterlude(rt: RpRuntimeHandle, ctx: PiExtensionConte
   }
   if (!text) return;
 
+  // Record as reader-only cutaway card & immediately auto-hide its fingerprint from future IC context (dramatic irony with zero PC knowledge leak!)
+  const interludeMsg: PiMessage = {
+    role: "custom",
+    customType: "rp:event",
+    content: text,
+    display: true,
+    details: {
+      kind: "interlude",
+      readerOnly: true,
+      title: `🎞 幕后插叙 · ${promptTopic.slice(0, 24)}`,
+      subtitle: `T${state.turn} · 仅读者可见（已对主角隔离）`,
+    },
+  };
+  const interludeFp = computeMessageFingerprint(interludeMsg);
+  rt.commitTx({ kind: "hide_toggle", entryIds: [], fingerprints: [interludeFp], hidden: true });
+  rt.pi.sendMessage(
+    {
+      customType: "rp:event",
+      content: text,
+      display: true,
+      details: interludeMsg.details,
+    },
+    { triggerTurn: false },
+  );
+
   if (typeof ctx.ui.editor === "function") {
-    await ctx.ui.editor(`🎞 幕后插叙（关闭即清除，不污染主线）· ${promptTopic.slice(0, 22)}`, text);
-  } else {
-    await ctx.ui.select(`🎞 幕后插叙`, [...text.split(/\r?\n/).filter((l) => l.trim()).slice(0, 28), "✕ 关闭"]);
+    await ctx.ui.editor(`🎞 幕后插叙（仅读者可见，已对主角隔离）· ${promptTopic.slice(0, 22)}`, text);
   }
 }
 
@@ -3860,7 +4127,9 @@ export async function actionExportNovel(rt: RpRuntimeHandle, ctx: PiExtensionCon
     if (m.customType === "rp:ooc" || m.customType === "rp:event") continue;
     const fp = computeMessageFingerprint(m);
     if (state.hiddenEntryIds.has(e.id) || state.hiddenFingerprints.has(fp)) continue;
-    const txt = stripInlineDelta(extractMsgPlain(m)).trim();
+    const txt = stripInlineDelta(extractMsgPlain(m))
+      .replace(/<thought\b[^>]*>[\s\S]*?<\/thought\s*>/gi, "")
+      .trim();
     if (!txt || txt.startsWith("[OOC")) continue;
 
     if (m.customType === "rp:era") {
@@ -3951,7 +4220,7 @@ export async function actionToggleAntiGodmoding(rt: RpRuntimeHandle, ctx: PiExte
     ctx.ui.notify("当前会话未开启 RP 模式。", "warning");
     return;
   }
-  const cur = Boolean((state as SessionRpState & { antiGodmoding?: boolean }).antiGodmoding);
+  const cur = state.antiGodmoding !== false;
   const next = !cur;
   rt.commitTx({ kind: "anti_godmoding_set", enabled: next } as unknown as RpTxEntry);
   rt.refreshHud(ctx);

@@ -1,6 +1,6 @@
 /**
  * Optional Zero-Dependency Hybrid Semantic Embedding Recall (BM25 + Cosine Vector RRF)
- * with Disk-Backed LRU Vector Cache & Zero-Blocking Cached Auto-Recall Channel.
+ * with Disk-Backed LRU Vector Cache & Zero-Blocking / Low-Latency Async Auto-Recall Channel.
  */
 
 import { createHash } from "node:crypto";
@@ -94,23 +94,37 @@ export function cosineSimilarity(a: Float32Array | number[], b: Float32Array | n
 }
 
 /**
- * Reciprocal Rank Fusion (RRF, k=60): fuses two ranked ID lists without fragile score calibration.
+ * True N-way weighted Reciprocal Rank Fusion (RRF, k=60):
+ * fuses any number of ranked ID lists without fragile score calibration.
+ */
+export function reciprocalRankFusionN<T extends string | number>(
+  rankedLists: Array<{ ids: T[]; weight?: number }>,
+  k = 60,
+): Array<{ id: T; score: number }> {
+  const scores = new Map<T, number>();
+  for (const list of rankedLists) {
+    if (!list || list.ids.length === 0) continue;
+    const weight = list.weight ?? 1;
+    if (weight <= 0) continue;
+    for (let idx = 0; idx < list.ids.length; idx++) {
+      const id = list.ids[idx]!;
+      scores.set(id, (scores.get(id) ?? 0) + weight / (k + idx + 1));
+    }
+  }
+  return Array.from(scores.entries())
+    .map(([id, score]) => ({ id, score }))
+    .sort((a, b) => b.score - a.score);
+}
+
+/**
+ * Reciprocal Rank Fusion (RRF, k=60): 2-way backwards-compatible wrapper around `reciprocalRankFusionN`.
  */
 export function reciprocalRankFusion<T extends string | number>(
   bm25Ranked: T[],
   semanticRanked: T[],
   k = 60,
 ): Array<{ id: T; score: number }> {
-  const scores = new Map<T, number>();
-  bm25Ranked.forEach((id, idx) => {
-    scores.set(id, (scores.get(id) ?? 0) + 1 / (k + idx + 1));
-  });
-  semanticRanked.forEach((id, idx) => {
-    scores.set(id, (scores.get(id) ?? 0) + 1 / (k + idx + 1));
-  });
-  return Array.from(scores.entries())
-    .map(([id, score]) => ({ id, score }))
-    .sort((a, b) => b.score - a.score);
+  return reciprocalRankFusionN([{ ids: bm25Ranked }, { ids: semanticRanked }], k);
 }
 
 /**
@@ -140,6 +154,58 @@ export function getCachedSemanticRanking(
     const sim = cosineSimilarity(qVec, dVec);
     if (sim >= minSimilarity) {
       scored.push({ index: i, similarity: sim });
+    }
+  }
+  if (scored.length === 0) return null;
+  scored.sort((a, b) => b.similarity - a.similarity);
+  return scored;
+}
+
+/**
+ * Async single-query semantic ranking with tight timeout ceiling (default 280ms):
+ * reuses already-prewarmed cached document vectors and embeds ONLY the single `query` string
+ * asynchronously so Pi's `async context` hook gets live semantic RRF with graceful `null` fallback.
+ */
+export async function rankWithAsyncQueryEmbedding(
+  config: EmbeddingConfig | undefined,
+  query: string,
+  documents: string[],
+  options: { minSimilarity?: number; timeoutMs?: number } = {},
+): Promise<Array<{ index: number; similarity: number }> | null> {
+  if (!config?.enabled || !config.endpoint.trim() || !config.model.trim() || !query.trim() || documents.length === 0) {
+    return null;
+  }
+
+  const endpoint = config.endpoint.trim();
+  const model = config.model.trim();
+  const minSimilarity = options.minSimilarity ?? 0.30;
+  const timeoutMs = options.timeoutMs ?? 280;
+
+  // Collect cached document vectors first — if none are warm, bail out with 0ms network cost
+  const cachedDocs: Array<{ index: number; vec: Float32Array }> = [];
+  for (let i = 0; i < documents.length; i++) {
+    const trimmed = (documents[i] ?? "").trim().slice(0, 1800);
+    if (!trimmed) continue;
+    const dVec = lruGet(cacheKey(endpoint, model, trimmed));
+    if (dVec) {
+      cachedDocs.push({ index: i, vec: dVec });
+    }
+  }
+  if (cachedDocs.length === 0) return null;
+
+  const trimmedQuery = query.trim().slice(0, 1800);
+  let qVec = lruGet(cacheKey(endpoint, model, trimmedQuery));
+  if (!qVec) {
+    const embedded = await embedTexts(config, [trimmedQuery], timeoutMs);
+    qVec = embedded?.[0] ?? undefined;
+  }
+  if (!qVec) return null;
+
+  const scored: Array<{ index: number; similarity: number }> = [];
+  for (const doc of cachedDocs) {
+    const sim = cosineSimilarity(qVec, doc.vec);
+    if (sim >= minSimilarity) {
+      scored.push({ index: doc.index, similarity: sim });
     }
   }
   if (scored.length === 0) return null;
@@ -252,7 +318,12 @@ export async function rankBySemanticSimilarity(
 }
 
 /** Fire-and-forget background pre-warming so automatic per-turn RRF has warm vectors with 0 TTFT penalty. */
-export function prewarmEmbeddingCache(config: EmbeddingConfig | undefined, texts: string[]): void {
+export function prewarmEmbeddingCache(
+  config: EmbeddingConfig | undefined,
+  texts: string[],
+  maxTexts = 512,
+): void {
   if (!config?.enabled || texts.length === 0) return;
-  void embedTexts(config, texts.slice(0, 128), 6000).catch(() => {});
+  const cap = Math.max(1, Math.min(maxTexts, 512));
+  void embedTexts(config, texts.slice(0, cap), 12000).catch(() => {});
 }

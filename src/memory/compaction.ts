@@ -26,17 +26,9 @@ function extractMessagePlainText(msg: PiMessage): string {
 function stripCompactionNoise(raw: string): string {
   return raw
     .replace(/<(?:think|thinking|thought|reasoning)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought|reasoning)\s*>/gi, "")
-    .replace(/<rp_state_frame>[\s\S]*?<\/rp_state_frame>/gi, "")
-    .replace(/<rp_drama_beat>[\s\S]*?<\/rp_drama_beat>/gi, "")
-    .replace(/<rp_recalled_context>[\s\S]*?<\/rp_recalled_context>/gi, "")
-    .replace(/<rp_director_note>[\s\S]*?<\/rp_director_note>/gi, "")
+    .replace(/<(rp_[a-z0-9_]+)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
     .replace(/<lorebook_title_hints>[\s\S]*?<\/lorebook_title_hints>/gi, "")
-    .replace(/<rp_recent_changes>[\s\S]*?<\/rp_recent_changes>/gi, "")
-    .replace(/<rp_voice_anchors>[\s\S]*?<\/rp_voice_anchors>/gi, "")
-    .replace(/<rp_physical_scene>[\s\S]*?<\/rp_physical_scene>/gi, "")
-    .replace(/<rp_living_world>[\s\S]*?<\/rp_living_world>/gi, "")
-    .replace(/<rp_persona_update>[\s\S]*?<\/rp_persona_update>/gi, "")
-    .replace(/<rp_monologue_cue>[\s\S]*?<\/rp_monologue_cue>/gi, "")
+    .replace(/\[\[RP_DELTA\]\][\s\S]*?(?:\[\[\/RP_DELTA\]\]|$)/gi, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -273,24 +265,40 @@ export function maybeBuildAutoSceneChapter(
     .trim()
     .slice(0, 18);
 
-  const sliceFacts = Array.from(state.facts.values())
+  const rawSliceFacts = Array.from(state.facts.values())
     .filter((f) => f.validFromTurn >= startTurn && f.validFromTurn <= endTurn)
-    .slice(-5)
-    .map((f) => f.statement);
+    .slice(-5);
+  const sliceFacts = rawSliceFacts.map((f) => f.statement);
   const sliceAudit = state.auditLog
     .filter((a) => a.turn >= startTurn && a.turn <= endTurn)
     .slice(-6)
     .map((a) => a.summary);
-  const sliceHooks = Array.from(state.foresights.values())
+  const rawSliceHooks = Array.from(state.foresights.values())
     .filter((h) => h.status === "open" && h.plantedTurn >= startTurn)
-    .slice(-3)
-    .map((h) => `伏笔：${h.summary}`);
-  const sliceEchoes = Array.from(state.consequences.values())
+    .slice(-3);
+  const sliceHooks = rawSliceHooks.map((h) => `伏笔：${h.summary}`);
+  const rawSliceEchoes = Array.from(state.consequences.values())
     .filter((e) => e.status === "pending" && e.plantedTurn >= startTurn)
-    .slice(-3)
-    .map((e) => `因果：${e.choice} → ${e.consequence}`);
+    .slice(-3);
+  const sliceEchoes = rawSliceEchoes.map((e) => `因果：${e.choice} → ${e.consequence}`);
+  const rawSliceBeliefs = state.beliefs
+    .filter((b) => b.turn >= startTurn && b.turn <= endTurn)
+    .slice(-3);
+  const sliceBeliefs = rawSliceBeliefs.map((b) => `信念：${b.actorId}→${b.target}（${b.belief}）`);
+  const rawSliceCommitments = Array.from(state.commitments.values())
+    .filter((c) => c.createdTurn >= startTurn && c.createdTurn <= endTurn)
+    .slice(-3);
+  const sliceCommitments = rawSliceCommitments.map(
+    (c) => `约定(${c.status === "fulfilled" ? "已履约" : c.status === "broken" ? "已违约" : "进行中"})：${c.actor}→${c.target}「${c.promise}」`,
+  );
+  const rawSliceStorylets = Array.from(state.storylets.values())
+    .filter((s) => (s.createdTurn >= startTurn && s.createdTurn <= endTurn) || s.status === "completed")
+    .slice(-2);
+  const sliceStorylets = rawSliceStorylets.map(
+    (s) => `剧情节点(${s.status === "completed" ? "已完成" : s.status})：${s.title}`,
+  );
 
-  const bullets = [...sliceFacts, ...sliceHooks, ...sliceEchoes];
+  const bullets = [...sliceFacts, ...sliceBeliefs, ...sliceCommitments, ...sliceStorylets, ...sliceHooks, ...sliceEchoes];
   if (bullets.length === 0 && sliceAudit.length > 0) {
     bullets.push(...sliceAudit.slice(0, 4));
   }
@@ -315,8 +323,13 @@ export function maybeBuildAutoSceneChapter(
       ...state.presentNpcs,
       ...(prevLocation ? [prevLocation.replace(/[（(][^）)]*[）)]/g, "").trim()] : []),
       ...(state.location ? [state.location.replace(/[（(][^）)]*[）)]/g, "").trim()] : []),
-    ].filter(Boolean)),
-  ).slice(0, 8);
+      ...rawSliceFacts.flatMap((f) => f.entities),
+      ...rawSliceHooks.flatMap((h) => h.entities),
+      ...rawSliceEchoes.flatMap((e) => e.entities),
+      ...rawSliceBeliefs.flatMap((b) => [b.actorId, b.target]),
+      ...rawSliceCommitments.flatMap((c) => [c.actor, c.target]),
+    ].map((x) => x.trim()).filter(Boolean)),
+  ).slice(0, 12);
 
   return {
     id: `mb_auto_t${startTurn}_${endTurn}`,

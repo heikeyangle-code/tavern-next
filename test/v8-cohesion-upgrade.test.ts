@@ -1,0 +1,163 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { compileCharacterCard, exportCardToCcv3Json } from "../src/parser/card-compiler.js";
+import { compileLoreBook } from "../src/parser/lore-compiler.js";
+import { recallCardKnowledge } from "../src/parser/card-knowledge.js";
+import { recallLoreWithGraphPpr } from "../src/memory/graph-ppr.js";
+import { buildEntityRegistry } from "../src/memory/entity-registry.js";
+import { recallHistory } from "../src/memory/history-recall.js";
+import { createInitialRpState, applyRpTx } from "../src/engine/state-replay.js";
+import { parseAndValidateInlineDelta } from "../src/engine/inline-delta.js";
+import { evaluateCausalCascades } from "../src/engine/causal-bus.js";
+import { selectFactionPressures } from "../src/engine/world-sim.js";
+import { buildEpistemicProjection, classifySceneRegister } from "../src/context/epistemic-projection.js";
+import { buildZone1FrozenPrefix, buildZone3TransientTail } from "../src/context/zone-builder.js";
+
+test("v8-1: P0 state integrity (stat no double-add, bond key parity, faction cooldown, hidden history isolation)", () => {
+  const st = createInitialRpState();
+  st.active = true;
+  st.turn = 10;
+  st.presentNpcs = ["林清雪"];
+
+  applyRpTx(st, { kind: "stat_patch", actorId: "林清雪", key: "信任", op: "set", value: 50, reason: "init" });
+  const statDelta = parseAndValidateInlineDelta("stat: 林清雪.信任 +5", st);
+  for (const tx of statDelta.txs) applyRpTx(st, tx);
+  assert.equal(st.stats["林清雪"]?.["信任"], 55, "stat +5 on 50 must equal 55, not 105");
+
+  applyRpTx(st, {
+    kind: "pair_bond_upsert",
+    bond: { id: "林清雪::苏晚晴", actorA: "林清雪", actorB: "苏晚晴", stance: "旧友", tension: 40, note: "同窗十年", updatedTurn: 10 },
+  });
+  const bondDelta = parseAndValidateInlineDelta("bond: 林清雪<->苏晚晴 | 信任加深 | +10", st);
+  for (const tx of bondDelta.txs) applyRpTx(st, tx);
+  const bond = Object.values(st.pairBonds)[0];
+  assert.equal(bond?.tension, 50, "bond +10 on 40 must equal 50");
+  assert.equal(bond?.note, "同窗十年", "bond note must be preserved");
+
+  // Faction pressure fires at T10 and again after 3-turn cooldown (T13)
+  applyRpTx(st, {
+    kind: "faction_upsert",
+    faction: { name: "北镇抚司", standing: -70, heat: 5, stance: "敌对", note: "通缉令", updatedTurn: 10 },
+  });
+  assert.equal(selectFactionPressures(st).length, 1);
+  st.turn = 13;
+  assert.equal(selectFactionPressures(st).length, 1);
+
+  // History recall respects hiddenEntryIds
+  const branch = [
+    { id: "e1", type: "message", message: { role: "user", content: "测试" } },
+    { id: "e2", type: "message", message: { role: "assistant", content: "秘密口令是紫金葫芦。" } },
+    { id: "e3", type: "message", message: { role: "user", content: "继续" } },
+    { id: "e4", type: "message", message: { role: "assistant", content: "风雪渐停。" } },
+  ];
+  st.hiddenEntryIds.add("e2");
+  const hist = recallHistory({ branch, query: "紫金葫芦", hiddenEntryIds: st.hiddenEntryIds });
+  assert.ok(!JSON.stringify(hist.result).includes("秘密口令"), "Hidden floor must not leak into history recall");
+});
+
+test("v8-2: CRLF lossless giant card, homonym disambiguation, Chinese pronoun salience, delay_until_recursion & CCV3 export", () => {
+  const filler = "北境驿站与盐路风物记录。\r\n".repeat(1600);
+  const desc =
+    `# 第一卷：总纲\r\n\r\n主角林清雪（绰号「霜剑」）。尾句_START_OK。\r\n\r\n` +
+    filler +
+    `\r\n## 苏晚晴\r\n\r\n白鹿书院史官苏晚晴。\r\n\r\n` +
+    `## 人物：林霜（北门药铺学徒）\r\n\r\n药童林霜擅长辨认毒草。END_LIN1。\r\n\r\n` +
+    `## 人物：林霜（锦衣卫百户·代号「霜刃」）\r\n\r\n北镇抚司武官林霜追查私盐。END_LIN2。\r\n\r\n` +
+    `# 终卷：密档\r\n\r\n第四枚玄铁鱼符沉在青石暗格。END_FINAL_OK。`;
+
+  const card = compileCharacterCard(
+    { spec: "chara_card_v3", spec_version: "3.0", data: { name: "林清雪", description: desc, first_mes: "雪夜。" } },
+    "v3",
+  );
+  const ki = card.knowledgeIndex!;
+  const allText = ki.passages.map((p) => p.text).join("\n");
+  assert.ok(allText.includes("尾句_START_OK"), "Start chapter tail preserved on CRLF");
+  assert.ok(allText.includes("END_FINAL_OK"), "Final chapter tail preserved on CRLF");
+
+  const reg = buildEntityRegistry({ card });
+  const pron = reg.expandQueryForRecall("我问她名单在哪里", {
+    messages: [{ role: "assistant", content: "苏晚晴转身走向书架。" }],
+  });
+  assert.ok(pron.salienceResolved.includes("苏晚晴"), "Chinese pronoun without spaces must resolve salient entity");
+
+  const homRes = recallCardKnowledge({
+    knowledgeIndex: ki,
+    queryText: "城北药铺学徒林霜擅长什么",
+    registry: reg,
+    tokenBudget: 2400,
+    maxPassages: 4,
+    isManual: true,
+  });
+  const homText = homRes.passages.map((p) => `${p.chapterPath}\n${p.text}`).join("\n");
+  assert.ok(homText.includes("毒草"), "Target homonym hit");
+  assert.ok(!homText.includes("北镇抚司"), "Conflicting homonym sibling suppressed");
+
+  const book = compileLoreBook({
+    entries: [
+      { id: "d1", comment: "二跳条目", keys: ["霜剑"], delay_until_recursion: true, content: "仅二跳", enabled: true },
+      { id: "ex1", comment: "装饰器", keys: ["私盐"], content: "@@exclude_keys 官府\n正文内容", enabled: true },
+    ],
+  });
+  const st = createInitialRpState();
+  st.active = true;
+  st.turn = 5;
+  const loreRes = recallLoreWithGraphPpr({ entries: book.entries, state: st, recentText: "霜剑", tokenBudget: 4000, registry: reg });
+  assert.ok(!loreRes.selected.some((e) => e.id === "d1"), "delay_until_recursion must not fire on direct hop-0 key");
+
+  const ccv3 = exportCardToCcv3Json(null, { ...card, loreBook: book }) as any;
+  const exOut = ccv3.data.character_book.entries.find((e: any) => e.id === "ex1");
+  assert.ok(String(exOut.content).includes("@@exclude_keys"), "CCV3 export preserves @@ decorators");
+  assert.equal(typeof exOut.position, "string", "CCV3 export uses string position");
+});
+
+test("v8-3: Epistemic Projection (PCView vs DirectorView), Causal Bus & Persona v2 disguise/secrets", () => {
+  const st = createInitialRpState();
+  st.active = true;
+  st.turn = 6;
+  st.location = "客栈";
+  st.presentNpcs = ["林清雪"];
+  st.currentPersona = {
+    id: "p_v2",
+    name: "陆行舟",
+    description: "表面是行脚商，实为前朝暗探",
+    aliases: ["阿舟"],
+    disguise: { active: true, coverName: "周掌柜", coverIdentity: "江南茶商", seenThroughBy: [] },
+    secrets: ["腰间藏着密诏"],
+  };
+  applyRpTx(st, {
+    kind: "fact_add",
+    fact: { id: "f_secret", statement: "林清雪暗中勾结北镇抚司", entities: ["林清雪"], witnessIds: ["林清雪"], validFromTurn: 3, validUntilTurn: null },
+  });
+  applyRpTx(st, {
+    kind: "fact_add",
+    fact: { id: "f_pub", statement: "城门已落锁", entities: ["城门"], witnessIds: "public", validFromTurn: 4, validUntilTurn: null },
+  });
+  applyRpTx(st, {
+    kind: "faction_upsert",
+    faction: { name: "北镇抚司", standing: -60, heat: 5, stance: "追捕", updatedTurn: 6 },
+  });
+
+  const card = compileCharacterCard({ spec: "chara_card_v2", data: { name: "林清雪", description: "长史", first_mes: "坐。" } }, "v2");
+  const pcView = buildEpistemicProjection({ state: st, card, mode: "pc" });
+  const dirView = buildEpistemicProjection({ state: st, card, mode: "director" });
+
+  assert.ok(!JSON.stringify(pcView).includes("暗中勾结北镇抚司"), "PCView physically withholds non-witnessed secrets");
+  assert.ok(JSON.stringify(dirView).includes("暗中勾结北镇抚司"), "DirectorView retains full fabula");
+
+  const reg = classifySceneRegister(st, "她冷冷盯着你，刀锋出鞘三寸");
+  assert.ok(["tactical_crisis", "court_intrigue", "investigation", "intimate_banter", "exploration"].includes(reg));
+
+  // Causal Bus: heat >= 5 auto-arms faction entanglement storylet
+  const derived = evaluateCausalCascades({
+    tx: { kind: "faction_upsert", faction: { name: "北镇抚司", standing: -60, heat: 5, stance: "追捕", updatedTurn: 6 } },
+    prevLocation: "客栈",
+    state: st,
+  });
+  assert.ok(derived.some((t) => t.kind === "storylet_upsert"), "Causal bus auto-arms faction heat >= 5 storylet");
+
+  // Zone 3 renders Persona v2 disguise & dynamic RP_DELTA keys for rpg-sandbox
+  const z1 = buildZone1FrozenPrefix({ card, initialPersona: st.currentPersona, inlineDeltaEnabled: true, archetype: "rpg-sandbox" });
+  assert.ok(z1.includes("stat:") && z1.includes("inv:") && z1.includes("phys:"), "RPG archetype includes stat/inv/phys");
+  const z3 = buildZone3TransientTail({ card, state: st, recalledLore: [], recentText: "客栈" });
+  assert.ok(z3.includes("<rp_persona_disguise>") && z3.includes("周掌柜"), "Zone 3 injects active Persona v2 disguise");
+});

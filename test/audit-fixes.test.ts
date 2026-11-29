@@ -830,7 +830,7 @@ test("v6.6-sdk-convergence: slim archetype RP_DELTA protocol, zero double-write 
   assert.ok(z1World.includes("[[RP_DELTA]]"));
   assert.ok(z1World.includes("route:"));
   assert.ok(z1World.includes("faction:"));
-  assert.ok(!z1World.includes("phys:"));
+  assert.ok(z1World.includes("phys:"));
 
   const z1Comp = buildZone1FrozenPrefix({
     card,

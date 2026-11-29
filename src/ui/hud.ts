@@ -27,6 +27,7 @@ import {
 } from "./renderers.js";
 
 const MOBILE_MAX_COLS = 44;
+const MAX_MOBILE_FULL_LINES = 8;
 
 const PACING_LABEL: Record<PacingMode, string> = {
   relaxed: "舒缓",
@@ -64,6 +65,10 @@ export function formatRpStatusLine(
 
   // Priority-ordered optional segments (trimmed by display columns so total stays <= 44 cols)
   const optionalSegs: string[] = [];
+  if (state.encounter) optionalSegs.push(`⚔R${state.encounter.round}`);
+  if (state.currentPersona.disguise?.active && state.currentPersona.disguise.coverName) {
+    optionalSegs.push(`🎭${clampSeg(state.currentPersona.disguise.coverName, 8)}`);
+  }
   if (state.location) optionalSegs.push(clampSeg(state.location, 12));
   if (state.worldTimeLabel) optionalSegs.push(clampSeg(state.worldTimeLabel, 10));
   else if (state.era) optionalSegs.push(clampSeg(state.era, 10));
@@ -140,8 +145,10 @@ function buildHudRawLines(
 
   const openHooks = Array.from(state.foresights.values()).filter((h) => h.status === "open").length;
   const activeFlagNames = Object.entries(state.flags).filter(([, v]) => Boolean(v)).map(([k]) => k);
+  const activeDisguise = state.currentPersona.disguise?.active ? state.currentPersona.disguise : null;
   const metaParts = [
-    `扮演:${state.currentPersona.name}`,
+    activeDisguise ? `🎭${activeDisguise.coverName}(${state.currentPersona.name})` : `扮演:${state.currentPersona.name}`,
+    state.encounter ? `⚔R${state.encounter.round}` : null,
     `节奏:${PACING_LABEL[state.pacingMode]}`,
     openHooks > 0 ? `伏笔:${openHooks}` : null,
     state.memoryBooks.size > 0 ? `记忆书:${state.memoryBooks.size}` : null,
@@ -154,6 +161,10 @@ function buildHudRawLines(
 
   if (activeFlagNames.length > 0) {
     lines.push(`│ 🚩 状态  ${activeFlagNames.slice(0, 5).join(" · ")}${activeFlagNames.length > 5 ? ` (+${activeFlagNames.length - 5})` : ""}`);
+  }
+
+  if (state.encounter) {
+    lines.push(`│ ⚔ 遭遇  R${state.encounter.round} ${state.encounter.title}${state.encounter.stakes ? ` · ${state.encounter.stakes}` : ""}`);
   }
 
   if (state.sceneObjective) {
@@ -305,7 +316,14 @@ export function renderRpHud(
         { placement: "aboveEditor" },
       );
     } else {
-      const mobileClamped = rawLines.map((l) => truncateDisplayLine(l, MOBILE_MAX_COLS));
+      let mobileLines = rawLines;
+      if (rawLines.length > MAX_MOBILE_FULL_LINES) {
+        const footer = rawLines[rawLines.length - 1]!;
+        const keptBody = rawLines.slice(0, MAX_MOBILE_FULL_LINES - 2);
+        const hiddenCount = rawLines.length - keptBody.length - 1;
+        mobileLines = [...keptBody, `│ … 其余 ${hiddenCount} 项（/rp panel 查看）`, footer];
+      }
+      const mobileClamped = mobileLines.map((l) => truncateDisplayLine(l, MOBILE_MAX_COLS));
       ctx.ui.setWidget("rp-hud", mobileClamped, { placement: "aboveEditor" });
     }
   } else {

@@ -49,6 +49,7 @@ import { extractHeuristicVoiceAnchor } from "../parser/analyzer.js";
 import { applyPromptRegexRules } from "../parser/sanitizer.js";
 import type { EntityRegistry } from "../memory/entity-registry.js";
 import type { CardKnowledgeRecallResult } from "../parser/card-knowledge.js";
+import { classifySceneRegister, type SceneRegister } from "./epistemic-projection.js";
 
 function fnv1aSeed(str: string): number {
   let h = 2166136261;
@@ -61,7 +62,11 @@ function fnv1aSeed(str: string): number {
 
 function buildEngineProtocol(
   activeToolNames?: string[],
-  options?: { inlineDeltaEnabled?: boolean; archetype?: SessionRpState["archetype"] },
+  options?: {
+    inlineDeltaEnabled?: boolean;
+    archetype?: SessionRpState["archetype"];
+    modules?: SessionRpState["modules"];
+  },
 ): string {
   const active = activeToolNames ? new Set(activeToolNames) : null;
   const has = (name: string) => (active ? active.has(name) : true);
@@ -113,36 +118,42 @@ function buildEngineProtocol(
     lines.push(`- Active tools (skip on pure casual chat, invoke promptly when triggered): ${toolHints.join("; ")}.`);
   }
   if (hasWriteTools) {
+    const mods = options?.modules;
+    const isWorldArch =
+      archetype === "rpg-sandbox" || archetype === "epic-saga" || archetype === "mystery" || archetype === "ensemble";
     const coreKeys = [
       "`loc: 地点 | NPC1, NPC2`",
       "`time:`",
       "`obj:`",
       "`fact: 事实 [witness: ...]`",
       "`fact_off: 旧事实ID`",
+      "`spread: 事实ID -> NPC`",
       "`belief: A->B: 信念 | 诱因`",
       "`echo: 选择 -> 后果`",
+      "`promise: A->B: 承诺 | due: TN`",
+      "`phys: 角色 | outfit=... | pose=...`",
+      "`cfsm: 角色.轴 -> 状态`",
+      "`bond: A<->B | 立场 | ±N`",
+      "`agenda: 角色 | 目标 | 行动 | eta:3` / `agenda_done: 角色`",
+      "`cond: 角色 | 状态 | 3t`",
+      "`flag: 键=true`",
+      "`hook: 伏笔 | 提示` / `hook_done: ID`",
+      "`storylet_add: 标题 | 触发剧情` / `storylet_done: ID`",
     ];
-    const extraKeys =
-      archetype === "rpg-sandbox" || archetype === "epic-saga" || archetype === "mystery"
-        ? [
-            "`clock: ID +1`",
-            "`flag: 键=true`",
-            "`route: 地A<->地B | 耗时`",
-            "`faction: 势力 standing=±N heat=+1`",
-            "`encounter: 名称 | stakes=...` / `encounter_end`",
-          ]
-        : [
-            "`promise: A->B: 承诺 | due: TN`",
-            "`phys: 角色 | outfit=... | pose=...`",
-            "`stat: 角色.键 +N`",
-            "`cfsm: 角色.轴 -> 状态`",
-            "`bond: A<->B | 立场 | ±N`",
-            "`agenda: 角色 | 目标 | 行动 | eta:3`",
-            "`storylet_add: 标题 | 触发剧情`",
-            "`hook: 伏笔 | 提示`",
-          ];
+    const moduleKeys: string[] = [];
+    if (mods?.stats !== false || isWorldArch) moduleKeys.push("`stat: 角色.键 +N`");
+    if (mods?.inventory !== false || isWorldArch) moduleKeys.push("`inv: 角色.物品 ±N`");
+    if (mods?.clocks !== false || isWorldArch) moduleKeys.push("`clock: ID +1`");
+    if (mods?.stages !== false || archetype === "epic-saga") moduleKeys.push("`stage: 幕次`");
+    if (isWorldArch || mods?.stats || mods?.clocks || mods?.stages) {
+      moduleKeys.push(
+        "`route: 地A<->地B | 耗时`",
+        "`faction: 势力 standing=±N heat=+1`",
+        "`encounter: 名称 | stakes=...` / `encounter_end`",
+      );
+    }
     lines.push(
-      `- Prose-first sync: Write uninterrupted literary prose FIRST. Only when concrete state changes (omit on pure banter turns; update at most 2–4 changed fields per turn), append a compact \`[[RP_DELTA]]...[[/RP_DELTA]]\` block at the very end (stripped before display). Keys: ${[...coreKeys, ...extraKeys].join(", ")}.`,
+      `- Prose-first sync: Write uninterrupted literary prose FIRST. Only when concrete state changes (omit on pure banter turns; update at most 2–4 changed fields per turn), append a compact \`[[RP_DELTA]]...[[/RP_DELTA]]\` block at the very end (stripped before display). Keys: ${[...coreKeys, ...moduleKeys].join(", ")}.`,
     );
   }
   if (!hasWriteTools) {
@@ -257,6 +268,7 @@ export function buildZone1FrozenPrefix(options: {
   activeToolNames?: string[];
   inlineDeltaEnabled?: boolean;
   archetype?: SessionRpState["archetype"];
+  modules?: SessionRpState["modules"];
 }): string {
   const {
     card,
@@ -267,6 +279,7 @@ export function buildZone1FrozenPrefix(options: {
     activeToolNames,
     inlineDeltaEnabled,
     archetype,
+    modules,
   } = options;
   const charName = card.identity.nickname || card.identity.name;
   const groupMembers = [charName, ...extraCastCards.map((c) => c.identity.nickname || c.identity.name)];
@@ -299,7 +312,7 @@ export function buildZone1FrozenPrefix(options: {
   const sections: string[] = [];
 
   // 1. Dynamic engine protocol synced 1:1 with active tools (zero ghost tools, crystal-clear dice trigger rule)
-  sections.push(buildEngineProtocol(activeToolNames, { inlineDeltaEnabled, archetype }));
+  sections.push(buildEngineProtocol(activeToolNames, { inlineDeltaEnabled, archetype, modules: modules ?? card.worldProfile?.modules }));
 
   // 2. Preset Zone 1 prompts (before chatHistory)
   if (preset && preset.zone1Prompts.length > 0) {
@@ -375,11 +388,21 @@ export function buildZone1FrozenPrefix(options: {
   }
 
   // 6. Initial Persona (mid-session persona changes go into Zone 3 so Zone 1 stays frozen!)
+  const pHeader = `## Player Persona: ${initialPersona.name}${initialPersona.title ? ` (${initialPersona.title})` : ""}${initialPersona.pronouns ? ` [${initialPersona.pronouns}]` : ""}`;
+  const pLines: string[] = [pHeader];
   if (initialPersona.description.trim()) {
-    sections.push(`## Player Persona: ${initialPersona.name}\n${initialPersona.description.trim()}`);
-  } else {
-    sections.push(`## Player Persona: ${initialPersona.name}`);
+    pLines.push(initialPersona.description.trim());
   }
+  if (initialPersona.appearance?.trim()) {
+    pLines.push(`Appearance: ${initialPersona.appearance.trim()}`);
+  }
+  if (initialPersona.skills && initialPersona.skills.length > 0) {
+    const skillStr = initialPersona.skills
+      .map((sk) => `${sk.name}${sk.level ? ` (${sk.level})` : ""}${sk.modifier !== undefined ? ` ${sk.modifier >= 0 ? "+" : ""}${sk.modifier}` : ""}${sk.note ? ` — ${sk.note}` : ""}`)
+      .join("; ");
+    pLines.push(`Skills: ${skillStr}`);
+  }
+  sections.push(pLines.join("\n"));
 
   return sections.join("\n\n");
 }
@@ -514,6 +537,12 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
         ? Object.values(state.clocks)
             .sort((a, b) => a.clockId.localeCompare(b.clockId))
             .map((c) => `${c.label}:${c.value}/${c.max}${c.completed ? "(done)" : ""}`)
+        : undefined,
+    factions:
+      Object.keys(state.factions).length > 0
+        ? Object.values(state.factions)
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .map((f) => `${f.name}:standing=${f.standing},heat=${f.heat}/6`)
         : undefined,
     stats: Object.keys(state.stats).length > 0 ? state.stats : undefined,
     inventory: Object.keys(state.inventory).length > 0 ? state.inventory : undefined,
@@ -653,7 +682,8 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
     dramaBeats.push(`[DICE ${critLabel}] ${state.lastRoll.expression}=${state.lastRoll.total}${state.lastRoll.reason ? ` (${state.lastRoll.reason})` : ""} — make this dramatic swing unmistakable!`);
   }
   for (const pb of Object.values(state.pairBonds)) {
-    if (pb.lastCrisisTurn !== undefined && state.turn - pb.lastCrisisTurn > 1) continue;
+    const sinceCrisis = pb.lastCrisisTurn !== undefined ? state.turn - pb.lastCrisisTurn : null;
+    if (sinceCrisis !== null && sinceCrisis > 1 && sinceCrisis < 3) continue;
     if (pb.tension <= -60) {
       dramaBeats.push(`[RELATIONSHIP RIFT] ${pb.actorA} ↔ ${pb.actorB} (${pb.stance}, tension ${pb.tension}) is at breaking point.`);
     } else if (pb.tension >= 60) {
@@ -681,13 +711,33 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
     pushSection(encFrame, 1);
   }
 
-  // 2. Mid-session persona switch notice (keeps Zone 1 frozen)
+  // 2. Mid-session persona switch & active disguise notice (keeps Zone 1 frozen)
   if (state.personaChangedMidSession) {
-    const pDesc = state.currentPersona.description.trim();
-    pushSection(
-      `<rp_persona_update>\nCurrent player persona is now: ${state.currentPersona.name}${pDesc ? ` — ${pDesc}` : ""}\n</rp_persona_update>`,
-      1,
-    );
+    const cp = state.currentPersona;
+    const pDetails: string[] = [
+      `Active player persona OVERRIDES Zone 1's initial persona: ${cp.name}${cp.title ? ` (${cp.title})` : ""}${cp.pronouns ? ` [${cp.pronouns}]` : ""}`,
+    ];
+    if (cp.description.trim()) pDetails.push(`Description: ${cp.description.trim()}`);
+    if (cp.appearance?.trim()) pDetails.push(`Appearance: ${cp.appearance.trim()}`);
+    if (cp.voiceStyle?.trim()) pDetails.push(`Voice Style: ${cp.voiceStyle.trim()}`);
+    if (cp.skills && cp.skills.length > 0) {
+      pDetails.push(
+        `Skills: ${cp.skills.map((sk) => `${sk.name}${sk.level ? `(${sk.level})` : ""}${sk.modifier !== undefined ? ` ${sk.modifier >= 0 ? "+" : ""}${sk.modifier}` : ""}`).join(", ")}`,
+      );
+    }
+    pushSection(`<rp_persona_active>\n${pDetails.join("\n")}\n</rp_persona_active>`, 1);
+  }
+  if (state.currentPersona.disguise?.active) {
+    const d = state.currentPersona.disguise;
+    const seenList = d.seenThroughBy.length > 0 ? d.seenThroughBy.join(", ") : "(none)";
+    const dLines = [
+      `Cover Name: ${d.coverName}`,
+      `Cover Identity: ${d.coverIdentity}`,
+      ...(d.coverAppearance ? [`Cover Appearance: ${d.coverAppearance}`] : []),
+      `Seen Through By: ${seenList}`,
+      `Epistemic Rule: Any NPC NOT listed in "Seen Through By" MUST perceive and address the player strictly as "${d.coverName}" (${d.coverIdentity}) and cannot recognize their true identity unless uncovered in-scene.`,
+    ];
+    pushSection(`<rp_persona_disguise>\n${dLines.join("\n")}\n</rp_persona_disguise>`, 1);
   }
 
   // 3. Recalled Lore + Memory Books + Bi-Temporal Facts (with Epistemic Blind Spots) + RoleMemo DualMem Beliefs + Foresights
@@ -763,14 +813,20 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   // RoleMemo DualMem Character Beliefs with HEART-Bench Per-Character Perspective Filtering:
   // Avoid mixing off-screen characters' private beliefs into present characters' decision context!
   if (state.beliefs.length > 0) {
-    const presentSet = new Set(state.presentNpcs.map((n) => n.toLowerCase()));
+    const presentSet = new Set(
+      state.presentNpcs.map((n) => (registry ? registry.resolveCanonical(n).toLowerCase() : n.toLowerCase())),
+    );
+    const charCanonLow = (registry ? registry.resolveCanonical(charName) : charName).toLowerCase();
     const recentLower = recentText.toLowerCase();
+    const recentCanonEntities = registry ? new Set(registry.scanEntities(recentText).map((e) => e.toLowerCase())) : null;
     const relevantBeliefs = selectRelevantBeliefs(state, recentText, 10, registry)
       .filter((b) => {
         if (presentSet.size === 0) return true;
         const actorLower = b.actorId.toLowerCase();
-        if (presentSet.has(actorLower) || actorLower === charName.toLowerCase()) return true;
-        return recentLower.includes(actorLower);
+        const actorCanon = (registry ? registry.resolveCanonical(b.actorId) : b.actorId).toLowerCase();
+        if (presentSet.has(actorLower) || presentSet.has(actorCanon) || actorCanon === charCanonLow) return true;
+        if (recentCanonEntities && recentCanonEntities.has(actorCanon)) return true;
+        return recentLower.includes(actorLower) || recentLower.includes(actorCanon);
       })
       .slice(0, 6);
     if (relevantBeliefs.length > 0) {
@@ -970,12 +1026,16 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   }
 
   // 4. Optional Director Pacing, Active Storylets, Genuine Narrative Health Guards & Active Director Notes
-  const pacingCue = PACING_HINTS[state.pacingMode];
+  const hasActiveClocks = Object.values(state.clocks).some((c) => !c.completed);
+  const pacingCue =
+    state.pacingMode === "dramatic" && !hasActiveClocks
+      ? "Pacing cue: Maintain taut narrative momentum — surface tensions organically and end beats with compelling hooks for player agency."
+      : PACING_HINTS[state.pacingMode];
   const lengthCue =
     state.responseLength === "concise"
-      ? "Length cue: Keep this reply crisp and punchy (~200-350 chars / 2-3 short paragraphs)."
+      ? "Length cue: Keep this reply crisp and punchy (~200-350字 / ~120-220 words, 2-3 short paragraphs)."
       : state.responseLength === "novel"
-        ? "Length cue: Write an immersive novel-length scene (~650-1000 chars) rich in concrete sensory detail and subtext."
+        ? "Length cue: Write an immersive novel-length scene (~650-1000字 / ~450-700 words) rich in concrete sensory detail and subtext."
         : null;
   const povCue =
     state.narrativePov === "second"
@@ -1020,15 +1080,20 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
         )
       : null;
 
-  // Anti-Sycophancy Friction Rule (fires when any present NPC is guarded/hostile in CFSM or has negative affinity)
-  const activeNpcLowerSet = new Set(
-    (state.presentNpcs.length > 0 ? state.presentNpcs : [charName]).map((n) => n.toLowerCase()),
-  );
-  const GUARDED_CFSM_RE = /guarded|wary|hostile|suspicious|cold|distrust|antagonistic|戒备|敌对|冷淡|警惕|怀疑|敌意|防备/i;
-  const AFFINITY_STAT_RE = /affection|affinity|trust|favor|favour|bond|relation|liking|loyalty|friendship|respect|好感|信任|亲密|关系|友善|信赖|忠诚/i;
+  // Anti-Sycophancy Friction Rule (fires when any present NPC is guarded/hostile in CFSM, has negative affinity, or high suspicion/alert)
+  const activeNpcList = state.presentNpcs.length > 0 ? state.presentNpcs : [charName];
+  const isActorPresent = (actor: string) =>
+    activeNpcList.some((n) =>
+      registry ? registry.sameEntity(n, actor) : n.toLowerCase() === actor.toLowerCase(),
+    );
+  const GUARDED_CFSM_RE =
+    /guarded|wary|hostile|suspicious|cold|distrust|antagonistic|resentful|aloof|bitter|defensive|icy|fearful|戒备|敌对|冷淡|警惕|怀疑|敌意|防备|厌恶|排斥|疏离|敌视|冰冷|愤恨/i;
+  const AFFINITY_STAT_RE =
+    /affection|affinity|trust|favor|favour|bond|relation|liking|loyalty|friendship|respect|reputation|好感|信任|亲密|关系|友善|信赖|忠诚|声望|亲近/i;
+  const INVERSE_HOSTILITY_STAT_RE = /警戒|怀疑|警惕|敌意|猜忌|suspicion|alert|hostility|wariness|distrust/i;
   let hasGuardedPresentNpc = false;
   for (const [actor, axes] of Object.entries(state.cfsmStates)) {
-    if (!activeNpcLowerSet.has(actor.toLowerCase())) continue;
+    if (!isActorPresent(actor)) continue;
     for (const rec of Object.values(axes)) {
       if (GUARDED_CFSM_RE.test(rec.state)) {
         hasGuardedPresentNpc = true;
@@ -1039,9 +1104,10 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   }
   if (!hasGuardedPresentNpc) {
     for (const [actor, statMap] of Object.entries(state.stats)) {
-      if (!activeNpcLowerSet.has(actor.toLowerCase())) continue;
+      if (!isActorPresent(actor)) continue;
       for (const [k, v] of Object.entries(statMap)) {
-        if (typeof v === "number" && v < 0 && AFFINITY_STAT_RE.test(k)) {
+        if (typeof v !== "number") continue;
+        if ((v < 0 && AFFINITY_STAT_RE.test(k)) || (v >= 60 && INVERSE_HOSTILITY_STAT_RE.test(k))) {
           hasGuardedPresentNpc = true;
           break;
         }
@@ -1056,6 +1122,7 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   // Multi-NPC Spotlight Director (avoids "polite conference call" syndrome when 2+ NPCs are present)
   const hasManualSpotlight = state.notes.some((n) => /spotlight|焦点|聚焦/i.test(n.text));
   let spotlightCue: string | null = null;
+  let primaryFocalNpc = state.presentNpcs[0] || charName;
   if (state.presentNpcs.length >= 2 && !hasManualSpotlight) {
     const talkMap = new Map<string, number>();
     for (const c of [card, ...extraCastCards]) {
@@ -1068,16 +1135,27 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
     }
     const n = state.presentNpcs.length;
     const userMsgLower = (lastUserMessage ?? "").toLowerCase();
+    const mentionedEntities =
+      registry && lastUserMessage ? registry.scanEntities(lastUserMessage) : [];
+    const encounterCombatants = state.encounter?.combatants.map((c) => c.name) ?? [];
+    const dueCommitActors = selectDueCommitments(state, recentText, registry).flatMap((c) => [c.actor, c.target]);
+    const matchesAny = (npc: string, list: string[]) =>
+      list.some((x) => (registry ? registry.sameEntity(npc, x) : npc.toLowerCase() === x.toLowerCase()));
     const ranked = state.presentNpcs.map((npc, idx) => {
       const talk = talkMap.get(npc.toLowerCase()) ?? 0.5;
       const slot = (idx + state.turn) % n;
       const rotBoost = slot === 0 ? 0.45 : slot === 1 ? 0.2 : 0;
-      const mentionedBoost = userMsgLower && userMsgLower.includes(npc.toLowerCase()) ? 2.0 : 0;
-      return { npc, score: talk + rotBoost + mentionedBoost, idx };
+      const directMention =
+        (userMsgLower && userMsgLower.includes(npc.toLowerCase())) || matchesAny(npc, mentionedEntities);
+      const mentionedBoost = directMention ? 2.0 : 0;
+      const encounterBoost = matchesAny(npc, encounterCombatants) ? 1.1 : 0;
+      const commitBoost = matchesAny(npc, dueCommitActors) ? 0.75 : 0;
+      return { npc, score: talk + rotBoost + mentionedBoost + encounterBoost + commitBoost, idx };
     });
     ranked.sort((a, b) => b.score - a.score || a.idx - b.idx);
     const focalCount = n >= 3 ? 2 : 1;
     const focalNpcs = ranked.slice(0, focalCount).map((r) => r.npc);
+    primaryFocalNpc = focalNpcs[0] || primaryFocalNpc;
     spotlightCue = `Spotlight Director: Focus active dialogue and reactions primarily on ${focalNpcs.join(" & ")} this turn; keep other present NPCs brief or reactive rather than taking equal turns.`;
   }
 
@@ -1108,7 +1186,7 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   // 4b. Optional Inner Monologue cue (styled cleanly by Markdown transformer)
   if (state.innerMonologue) {
     pushSection(
-      `<rp_monologue_cue>\nBefore the visible narrative prose, briefly include 1-2 intimate sentences of the focal character's unspoken inner monologue wrapped in <thought>...</thought>. Keep it deeply in-character and never leak out-of-world meta commentary.\n</rp_monologue_cue>`,
+      `<rp_monologue_cue>\nBefore the visible narrative prose, briefly include 1-2 in-character sentences of ${primaryFocalNpc}'s unspoken inner monologue wrapped in <thought>...</thought>. Keep it grounded in their current stance and never leak out-of-world meta commentary.\n</rp_monologue_cue>`,
       1,
     );
   }
@@ -1129,10 +1207,31 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
     pushSection(evaluateMacros(card.tailInstructions.postHistoryInstructions, macroCtx).trim(), 1);
   }
 
-  // 7. Optional End-of-Turn Immersive CYOA Choices (placed LAST for highest recency so it overrides preset/card "prose-only / no-options" rules when explicitly enabled by the player; zero Zone 1 KV-Cache mutation)
+  // 7. Optional End-of-Turn Register-Adaptive Affordance CYOA Choices (placed LAST for highest recency; zero Zone 1 KV-Cache mutation)
   if (state.cyoaChoices) {
+    const sceneRegister: SceneRegister = classifySceneRegister(state, recentText);
+    const registerGuidance: Record<SceneRegister, string> = {
+      intimate_banter:
+        "Register=intimate_banter: Offer 3–4 emotionally nuanced dialogue/gesture beats (warmth, teasing, quiet boundary, or vulnerable pivot). NEVER add mechanical risk/difficulty tags or artificial combat/investigation templates.",
+      tactical_crisis:
+        "Register=tactical_crisis: Frame 3–4 decisive options with clear Blades-style Position/Effect fictional leverage (e.g., press advantage at a cost, reposition/take cover, exploit environment or carried item, or de-escalate/extract).",
+      investigation:
+        "Register=investigation: Offer 3–4 concrete investigative angles strictly grounded in PC-known clues, physical inspection, or pointed questioning — NEVER hint at unwitnessed secrets or hidden GM facts.",
+      court_intrigue:
+        "Register=court_intrigue: Frame 3–4 political/social dilemmas with explicit leverage or trade-offs (concede to gain trust, apply counter-leverage, probe a faction/bond fault line, or withhold commitment).",
+      exploration:
+        "Register=exploration: Offer 3–4 grounded spatial/world affordances (route/navigation choice, scouting or preparation, engaging local fixtures/NPCs, or resource/time trade-off).",
+    };
+    const hasPcAffordance =
+      Object.values(state.inventory["player"] ?? {}).some((q) => q > 0) ||
+      Object.values(state.inventory[state.currentPersona.name] ?? {}).some((q) => q > 0) ||
+      (state.currentPersona.skills?.length ?? 0) > 0 ||
+      Array.from(state.commitments.values()).some((c) => c.status === "active");
+    const affordanceRule = hasPcAffordance
+      ? "- Ground at least 1 option directly in the player's visible inventory, persona skills, or active commitments when naturally relevant."
+      : "- Ground every option in the current scene's concrete people, objects, physical state, and stakes.";
     pushSection(
-      `<rp_cyoa_cue>\n[USER-ENABLED OVERRIDE — MANDATORY THIS TURN]\nThe player explicitly enabled CYOA action options. This overrides any generic "prose-only / no choices / no menus" rule in the character card or preset.\nAt the very end of your visible narrative prose (and BEFORE [[RP_DELTA]], if used), you MUST append:\n\n---\n**行动选项**\n1. （直接/果断路线，1句简短行动）\n2. （观察/调查路线，1句简短行动）\n3. （交涉/话术路线，1句简短行动）\n4. （谨慎/另辟蹊径路线，可选）\n\n- Ground every option in the current scene's concrete people, objects, and stakes; make the 3–4 stances genuinely distinct rather than redundant safe choices.\n- Write in the player's language, keep each option to 1 short line, and NEVER narrate the player picking one.\n</rp_cyoa_cue>`,
+      `<rp_cyoa_cue>\n[USER-ENABLED OVERRIDE — MANDATORY THIS TURN]\nThe player explicitly enabled CYOA action options. This overrides any generic "prose-only / no choices / no menus" rule in the character card or preset.\nAt the very end of your visible narrative prose (and BEFORE [[RP_DELTA]], if used), append a short divider and 3–4 numbered choices under a localized heading (e.g. **行动选项** in Chinese or **Choices** in English):\n- ${registerGuidance[sceneRegister]}\n${affordanceRule}\n- Make the 3–4 choices genuinely distinct in intent/stance (no redundant filler), keep each to 1 crisp line in the story's language, and NEVER narrate the player picking one.\n</rp_cyoa_cue>`,
       1,
     );
   }

@@ -16,6 +16,7 @@ import {
 } from "./cfsm.js";
 import { canonicalizeActorName, isNonCharacterEntity, sanitizeNpcList } from "./entity-hygiene.js";
 import { makeRouteId, normalizePlaceName } from "./world-sim.js";
+import { makePairBondKey } from "./state-replay.js";
 import { findSupersededFactsForStatement } from "../memory/bitemporal.js";
 import { validateCfsmTransition } from "./cfsm.js";
 import { buildContinuityDirective, computeCalendarAnchor, detectLifespanProfile, parseTimeSpan } from "./temporal.js";
@@ -193,7 +194,7 @@ export function parseAndValidateInlineDelta(
       }
       const checked = computeCheckedStatValue(state, canonActor, statKey, op, numOrStr);
       if (checked.ok && checked.clampedValue !== undefined) {
-        txs.push({ kind: "stat_patch", actorId: canonActor, key: statKey, op, value: checked.clampedValue, reason: "inline_delta" });
+        txs.push({ kind: "stat_patch", actorId: canonActor, key: statKey, op: "set", value: checked.clampedValue, reason: "inline_delta" });
         applied.push(`${canonActor}.${statKey}`);
       }
       continue;
@@ -617,7 +618,7 @@ export function parseAndValidateInlineDelta(
       if (pair.length >= 2) {
         const actorA = canonicalizeActorName(pair[0]!, hctx) || pair[0]!;
         const actorB = canonicalizeActorName(pair[1]!, hctx) || pair[1]!;
-        const id = [actorA.toLowerCase(), actorB.toLowerCase()].sort().join("<->");
+        const id = makePairBondKey(actorA, actorB);
         const prev = state.pairBonds[id];
         const stance = parts[1] || prev?.stance || "中立";
         let tension = prev?.tension ?? 0;
@@ -685,6 +686,99 @@ export function parseAndValidateInlineDelta(
         });
         applied.push(`agenda:${actor}`);
       }
+      continue;
+    }
+
+    if (key === "agenda_done" || key === "agenda_del") {
+      const rawActor = val.trim();
+      const canon = canonicalizeActorName(rawActor, hctx) || rawActor;
+      const matchedKey =
+        (state.npcAgendas[canon] ? canon : undefined) ??
+        Object.keys(state.npcAgendas).find((k) => k.toLowerCase() === canon.toLowerCase() || k.toLowerCase() === rawActor.toLowerCase());
+      if (matchedKey) {
+        txs.push({ kind: "agenda_delete", actorId: matchedKey });
+        applied.push(`agenda_done:${matchedKey}`);
+      }
+      continue;
+    }
+
+    if (key === "cond" || key === "condition") {
+      // e.g. `cond: player | 中毒 | 体力持续下降 | 3t` or `cond: 柳春娘 | 轻伤 | 2t`
+      const parts = val.split("|").map((s) => s.trim()).filter(Boolean);
+      if (parts.length >= 2) {
+        const actor = canonicalizeActorName(parts[0]!, hctx) || parts[0]!;
+        const label = parts[1]!;
+        if (actor && label && (actor === "player" || !isNonCharacterEntity(actor, hctx))) {
+          let remainingTurns: number | null = null;
+          const effectParts: string[] = [];
+          for (const seg of parts.slice(2)) {
+            const tm = /^(\d+)\s*(?:t|turns?|轮|回合)$/i.exec(seg);
+            if (tm) {
+              remainingTurns = Math.max(1, Number(tm[1]));
+            } else {
+              effectParts.push(seg);
+            }
+          }
+          const condId = `${actor.toLowerCase()}::${label.toLowerCase()}`;
+          txs.push({
+            kind: "condition_upsert",
+            condition: {
+              id: condId,
+              actorId: actor,
+              label,
+              effect: effectParts.length > 0 ? effectParts.join("；") : undefined,
+              remainingTurns,
+              appliedTurn: state.turn,
+            },
+          });
+          applied.push(`cond:${actor}.${label}`);
+        }
+      }
+      continue;
+    }
+
+    if (key === "cond_off" || key === "condition_off" || key === "cond_del") {
+      const parts = val.split("|").map((s) => s.trim()).filter(Boolean);
+      let matchedId: string | undefined;
+      if (parts.length >= 2) {
+        const actor = canonicalizeActorName(parts[0]!, hctx) || parts[0]!;
+        const label = parts[1]!;
+        const candidateId = `${actor.toLowerCase()}::${label.toLowerCase()}`;
+        if (state.conditions[candidateId]) {
+          matchedId = candidateId;
+        } else {
+          matchedId = Object.values(state.conditions).find(
+            (c) =>
+              (c.actorId.toLowerCase() === actor.toLowerCase() || c.actorId.toLowerCase() === parts[0]!.toLowerCase()) &&
+              c.label.toLowerCase() === label.toLowerCase(),
+          )?.id;
+        }
+      } else if (parts.length === 1) {
+        const raw = parts[0]!;
+        if (state.conditions[raw]) {
+          matchedId = raw;
+        } else {
+          matchedId = Object.values(state.conditions).find(
+            (c) => c.id.toLowerCase() === raw.toLowerCase() || c.label.toLowerCase() === raw.toLowerCase(),
+          )?.id;
+        }
+      }
+      if (matchedId) {
+        txs.push({ kind: "condition_remove", id: matchedId, reason: "inline_delta" });
+        applied.push(`cond_off:${matchedId}`);
+      }
+      continue;
+    }
+
+    if (key === "spatial" || key === "spatial_notes") {
+      const cleanSpatial = /^(?:none|clear|无|清空)$/i.test(val) ? "" : val;
+      txs.push({
+        kind: "physical_patch",
+        snapshot: { actorId: "", updatedTurn: state.turn },
+        spatialNotes: cleanSpatial,
+        reason: "inline_delta",
+      });
+      applied.push(`spatial:${cleanSpatial.slice(0, 16) || "(clear)"}`);
       continue;
     }
 

@@ -147,6 +147,16 @@ export interface TurnEndEvent {
   messageEntryId?: string;
   toolResultEntryIds?: string[];
   outcome?: "completed" | "aborted" | "error";
+  entries?: Array<Record<string, unknown>>;
+  continue?: boolean;
+  [key: string]: unknown;
+}
+
+export interface CacheWarmingDecisionEvent {
+  warmCost?: number;
+  missCost?: number;
+  continuationProbability?: number;
+  action?: "warm" | "stop";
   [key: string]: unknown;
 }
 
@@ -216,6 +226,7 @@ export interface PiExtensionAPI {
   on(event: "turn_end", handler: (event: TurnEndEvent, ctx: PiExtensionContext) => any): void;
   on(event: "session_shutdown", handler: (event: SessionShutdownEvent, ctx: PiExtensionContext) => any): void;
   on(event: "session_compact", handler: (event: SessionCompactEvent, ctx: PiExtensionContext) => any): void;
+  on(event: "cache_warming_decision", handler: (event: CacheWarmingDecisionEvent, ctx: PiExtensionContext) => any): void;
   on(event: string, handler: (event: any, ctx: PiExtensionContext) => any): void;
   registerTool(tool: PiToolDefinition): void;
   registerCommand(name: string, def: PiCommandDefinition): void;
@@ -484,6 +495,12 @@ export interface GateCondition {
   requiredNpcPresent?: string[];
   /** Optional numeric stat threshold checks (e.g. affection >= 60 or sanity <= 30) */
   statChecks?: Array<{ actorId?: string; key: string; gte?: number; lte?: number }>;
+  /** Optional CFSM state checks */
+  cfsmChecks?: Array<{ actorId?: string; axis: string; inStates: string[] }>;
+  /** Optional faction standing / heat checks */
+  factionChecks?: Array<{ name: string; minStanding?: number; maxStanding?: number; minHeat?: number; maxHeat?: number }>;
+  /** Optional inventory item ownership checks */
+  hasItems?: Array<{ actorId?: string; item: string; minQty?: number }>;
 }
 
 export type SelectiveLogic = "AND_ANY" | "NOT_ALL" | "NOT_ANY" | "AND_ALL";
@@ -530,6 +547,12 @@ export interface CompiledLoreEntry {
   graphSecondHopOnly: boolean;
   outletName?: string;
   staticPrebound: boolean;
+  /** Runtime match against active persona description/appearance/skills (SillyTavern matchPersonaDescription) */
+  matchPersonaDescription?: boolean;
+  /** Four-tier SillyTavern lorebook scope */
+  scope?: "chat" | "persona" | "character" | "global";
+  /** Preserved raw CCV3 @@/@@@ decorator header lines for lossless CCV3 export */
+  rawDecorators?: string[];
   gate?: GateCondition;
   entities: string[];
 }
@@ -582,10 +605,41 @@ export interface CompiledPreset {
 // 3. L1 Deterministic World Engine, Memory Books, DualMem, Storylets & X-Ray
 // ---------------------------------------------------------------------------
 
+export interface PersonaDisguise {
+  active: boolean;
+  coverName: string;
+  coverAppearance?: string;
+  coverIdentity: string;
+  /** NPCs who have seen through the disguise (epistemic boundary) */
+  seenThroughBy: string[];
+}
+
+export interface PersonaSkill {
+  name: string;
+  level?: string;
+  modifier?: number;
+  note?: string;
+}
+
 export interface PersonaProfile {
   id: string;
   name: string;
   description: string;
+  title?: string;
+  pronouns?: string;
+  aliases?: string[];
+  appearance?: string;
+  defaultAttire?: string;
+  voiceStyle?: string;
+  skills?: PersonaSkill[];
+  startingItems?: Array<{ item: string; qty: number; note?: string }>;
+  secrets?: string[];
+  disguise?: PersonaDisguise;
+  loreEntries?: CompiledLoreEntry[];
+  isDefault?: boolean;
+  boundCardSlugs?: string[];
+  injectionMode?: "zone1_static" | "zone3_dynamic";
+  updatedAt?: string;
 }
 
 export interface QuickReplyItem {
@@ -804,6 +858,7 @@ export interface LoreRecallTraceItem {
   matchedKey?: string;
   score: number;
   tokens: number;
+  scoreBreakdown?: { direct?: number; bm25?: number; ppr?: number; semantic?: number; rrf?: number };
 }
 
 export interface ContextXRaySnapshot {

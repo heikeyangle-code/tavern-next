@@ -1,9 +1,10 @@
 /**
  * EverMemOS ForesightStore: ranks open Chekhov's Guns / promises / countdowns
- * by relevance to current scene + urgency of linked progress clocks.
+ * by relevance to current scene + urgency of linked progress clocks (alias-aware).
  */
 
 import type { ForesightHook, SessionRpState } from "../types.js";
+import type { EntityRegistry } from "./entity-registry.js";
 
 function extractForesightTokens(text: string): Set<string> {
   const tokens = new Set<string>();
@@ -32,9 +33,11 @@ export function selectActiveForesights(
   state: SessionRpState,
   recentText: string,
   limit = 3,
+  registry?: EntityRegistry,
 ): ForesightHook[] {
-  const lower = recentText.toLowerCase();
-  const recentTokens = extractForesightTokens(recentText);
+  const expanded = registry ? registry.expandQueryForRecall(recentText).expandedText : recentText;
+  const lower = `${expanded}\n${state.location}\n${state.presentNpcs.join(" ")}`.toLowerCase();
+  const recentTokens = extractForesightTokens(expanded);
   const scored: Array<{ hook: ForesightHook; score: number }> = [];
 
   for (const hook of state.foresights.values()) {
@@ -42,8 +45,14 @@ export function selectActiveForesights(
     let score = 1;
     for (const ent of hook.entities) {
       const trimmed = ent.trim();
-      if (trimmed.length >= 2 && lower.includes(trimmed.toLowerCase())) {
+      if (trimmed.length < 2) continue;
+      if (lower.includes(trimmed.toLowerCase())) {
         score += 4;
+      } else if (registry) {
+        const aliases = registry.getAliases(trimmed);
+        if (aliases.some((al) => al.length >= 2 && lower.includes(al.toLowerCase()))) {
+          score += 4;
+        }
       }
     }
     const hintTokens = extractForesightTokens(`${hook.summary} ${hook.triggerHint}`);

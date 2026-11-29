@@ -6,6 +6,7 @@
  * Bridges: Card Identity + L1 entityAliases + Card Knowledge Entities + Lorebook Entities + Runtime NPCs/Factions.
  */
 
+import * as crypto from "node:crypto";
 import type { CompiledCard, PiMessage, SessionRpState } from "../types.js";
 
 export interface AcMatch {
@@ -116,7 +117,12 @@ export function acScan(automaton: AhoCorasickAutomaton, text: string): AcMatch[]
   return matches;
 }
 
-const PRONOUN_CUE_RE = /(?:^|[\s，。！？、“”"‘’'：:；;（(])(他|她|那人|对方|此人|那位|其人|那家伙|he|him|his|she|her|hers|they|them|their)(?:$|[\s，。！？、“”"‘’'：:；;）)])/i;
+/**
+ * Matches Chinese pronouns inside normal Chinese prose without requiring surrounding spaces/punctuation,
+ * while strictly enforcing word boundaries for English pronouns.
+ */
+const PRONOUN_CUE_RE =
+  /(?:他们|她们|他|她|它|那人|对方|此人|那位|其人|那家伙|这位|这人)|\b(?:he|him|his|she|her|hers|they|them|their|it|its)\b/i;
 
 function extractMsgPlain(m: PiMessage): string {
   if (typeof m.content === "string") return m.content;
@@ -127,6 +133,25 @@ function extractMsgPlain(m: PiMessage): string {
       .join("");
   }
   return "";
+}
+
+/** Extract meaningful 2+ char context tokens for homonym disambiguation. */
+function extractContextCues(text: string): string[] {
+  const cues: string[] = [];
+  const clean = text.toLowerCase();
+  const enWords = clean.match(/[a-z0-9_]{2,}/g) ?? [];
+  for (const w of enWords) cues.push(w);
+  const cjkRuns = clean.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  for (const run of cjkRuns) {
+    if (run.length <= 4) {
+      cues.push(run);
+    } else {
+      for (let i = 0; i <= run.length - 2; i++) {
+        cues.push(run.slice(i, i + 2));
+      }
+    }
+  }
+  return cues;
 }
 
 export interface EntityRegistry {
@@ -156,21 +181,94 @@ export interface EntityRegistry {
   };
 }
 
+const REGISTRY_CACHE_MAX = 16;
+const registryCache = new Map<string, EntityRegistry>();
+
+function computeRegistryFingerprint(options: {
+  card?: CompiledCard | null;
+  extraCastCards?: CompiledCard[];
+  state?: SessionRpState | null;
+}): string {
+  const h = crypto.createHash("sha1");
+  const { card, extraCastCards = [], state } = options;
+
+  for (const c of [card, ...extraCastCards]) {
+    if (!c) {
+      h.update("null\n");
+      continue;
+    }
+    h.update(`C:${c.id}|${c.identity.name}|${c.identity.nickname ?? ""}|${(c.identity.aliases ?? []).join(",")}\n`);
+    if (c.worldProfile?.entityAliases) {
+      for (const [k, v] of Object.entries(c.worldProfile.entityAliases)) {
+        h.update(`A:${k}=${v.join(",")}\n`);
+      }
+    }
+    if (c.knowledgeIndex) {
+      h.update(`K:${c.knowledgeIndex.contentHash}|${c.knowledgeIndex.entities.length}\n`);
+      for (const ent of c.knowledgeIndex.entities) {
+        h.update(`KE:${ent.canonical}=${ent.aliases.join(",")}|${ent.contextHints.join(",")}\n`);
+      }
+    }
+    h.update(`L:${c.loreBook.entries.length}\n`);
+    for (const e of c.loreBook.entries) {
+      h.update(`LE:${e.id}|${e.revision ?? 1}|${e.entities.join(",")}\n`);
+    }
+  }
+
+  if (state) {
+    const p = state.currentPersona;
+    h.update(
+      `P:${p?.name ?? ""}|${(p?.aliases ?? []).join(",")}|${p?.disguise?.active ? p.disguise.coverName : ""}\n`,
+    );
+    h.update(`N:${state.presentNpcs.join(",")}\n`);
+    h.update(`F:${Object.keys(state.factions).join(",")}\n`);
+    h.update(`FT:${state.facts.size}\n`);
+    for (const fact of state.facts.values()) {
+      h.update(`FE:${fact.id}:${fact.entities.join(",")}\n`);
+    }
+  }
+
+  return h.digest("hex");
+}
+
 /**
  * Build a unified EntityRegistry from primary card, co-cast cards, knowledge index, lorebook, and live state.
+ * Uses a lightweight fingerprint LRU cache to reuse the compiled Aho-Corasick automaton when inputs haven't changed.
  */
 export function buildEntityRegistry(options: {
   card?: CompiledCard | null;
   extraCastCards?: CompiledCard[];
   state?: SessionRpState | null;
 }): EntityRegistry {
+  const fp = computeRegistryFingerprint(options);
+  const cached = registryCache.get(fp);
+  if (cached) {
+    registryCache.delete(fp);
+    registryCache.set(fp, cached);
+    return cached;
+  }
+
   const { card, extraCastCards = [], state } = options;
   const canonicalDisplay = new Map<string, string>();
   const aliasToCanonical = new Map<string, string>();
   const canonicalToAliases = new Map<string, Set<string>>();
   const homonyms = new Map<string, Set<string>>();
+  const canonicalContextCues = new Map<string, Set<string>>();
 
-  const registerEntity = (rawCanonical: string, aliases: string[] = []) => {
+  const addContextCues = (canonLow: string, rawTexts: string[]) => {
+    let set = canonicalContextCues.get(canonLow);
+    if (!set) {
+      set = new Set();
+      canonicalContextCues.set(canonLow, set);
+    }
+    for (const t of rawTexts) {
+      for (const cue of extractContextCues(t)) {
+        set.add(cue);
+      }
+    }
+  };
+
+  const registerEntity = (rawCanonical: string, aliases: string[] = [], contextHints: string[] = []) => {
     const canon = rawCanonical.trim();
     if (canon.length < 2 || canon.length > 48) return;
     const canonLow = canon.toLowerCase();
@@ -180,9 +278,18 @@ export function buildEntityRegistry(options: {
     if (!canonicalToAliases.has(canonLow)) {
       canonicalToAliases.set(canonLow, new Set([canonLow]));
     }
-    if (!aliasToCanonical.has(canonLow)) {
+    const existingForCanon = aliasToCanonical.get(canonLow);
+    if (existingForCanon && existingForCanon !== canonLow) {
+      if (!homonyms.has(canonLow)) homonyms.set(canonLow, new Set([existingForCanon]));
+      homonyms.get(canonLow)!.add(canonLow);
+    } else {
       aliasToCanonical.set(canonLow, canonLow);
     }
+
+    if (contextHints.length > 0) {
+      addContextCues(canonLow, contextHints);
+    }
+
     for (const rawAl of aliases) {
       const al = rawAl.trim();
       if (al.length < 2 || al.length > 48) continue;
@@ -216,22 +323,29 @@ export function buildEntityRegistry(options: {
     // 3. Card Knowledge Index entities & aliases
     if (c.knowledgeIndex?.entities) {
       for (const ent of c.knowledgeIndex.entities) {
-        registerEntity(ent.canonical, ent.aliases);
+        registerEntity(ent.canonical, ent.aliases, ent.contextHints);
       }
     }
 
     // 4. Lorebook entities
     for (const entry of c.loreBook.entries) {
       for (const ent of entry.entities) {
-        registerEntity(ent, []);
+        registerEntity(ent, [], [entry.title]);
       }
     }
   }
 
-  // 5. Runtime state entities (presentNpcs, factions, persona, active facts)
+  // 5. Runtime state entities (presentNpcs, factions, persona v2 aliases & disguise, active facts)
   if (state) {
     if (state.currentPersona?.name) {
-      registerEntity(state.currentPersona.name, ["player"]);
+      const personaAliases: string[] = ["player"];
+      if (Array.isArray(state.currentPersona.aliases)) {
+        personaAliases.push(...state.currentPersona.aliases);
+      }
+      if (state.currentPersona.disguise?.active && state.currentPersona.disguise.coverName?.trim()) {
+        personaAliases.push(state.currentPersona.disguise.coverName.trim());
+      }
+      registerEntity(state.currentPersona.name, personaAliases);
     }
     for (const npc of state.presentNpcs) registerEntity(npc, []);
     for (const fac of Object.keys(state.factions)) registerEntity(fac, []);
@@ -304,38 +418,110 @@ export function buildEntityRegistry(options: {
     return found.slice(0, limit);
   };
 
+  /**
+   * If `pattern` is a known homonym (>= 2 canonicals), try to disambiguate using context clues in `queryLower`.
+   * Returns the unique winning `canonicalLower` if context clues clearly select one, or `null` if ambiguous.
+   */
+  const disambiguateHomonym = (pattern: string, queryLower: string): string | null => {
+    const group = homonyms.get(pattern);
+    if (!group || group.size < 2) return null;
+
+    let bestCanon: string | null = null;
+    let bestScore = 0;
+    let tied = false;
+
+    for (const candCanonLow of group) {
+      let score = 0;
+      // Direct mention of the disambiguated canonical itself (if different from the shared surface pattern)
+      if (candCanonLow !== pattern && queryLower.includes(candCanonLow)) {
+        score += 5;
+      }
+      // Non-homonym aliases unique to this candidate
+      const candAliases = canonicalToAliases.get(candCanonLow);
+      if (candAliases) {
+        for (const al of candAliases) {
+          if (al === pattern || homonyms.has(al)) continue;
+          if (queryLower.includes(al)) score += 4;
+        }
+      }
+      // Context cues from card knowledge / lorebook titles
+      const cues = canonicalContextCues.get(candCanonLow);
+      if (cues) {
+        for (const cue of cues) {
+          if (cue === pattern || pattern.includes(cue) || cue.includes(pattern)) continue;
+          if (cue.length >= 2 && queryLower.includes(cue)) score += 1;
+        }
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestCanon = candCanonLow;
+        tied = false;
+      } else if (score > 0 && score === bestScore) {
+        tied = true;
+      }
+    }
+
+    return bestScore > 0 && !tied ? bestCanon : null;
+  };
+
   const expandQueryForRecall = (
     queryText: string,
     opts?: { messages?: PiMessage[]; presentNpcs?: string[] },
   ) => {
     const hits = acScan(automaton, queryText);
+    const queryLower = queryText.toLowerCase();
     const matchedCanonicalsSet = new Set<string>();
     const matchedAliases: Array<{ alias: string; canonical: string }> = [];
     const expansionTerms = new Set<string>();
+    const resolvedHomonymCache = new Map<string, string | null>();
 
     for (const h of hits) {
+      const homGroup = homonyms.get(h.pattern);
+      if (homGroup && homGroup.size >= 2) {
+        let winner = resolvedHomonymCache.get(h.pattern);
+        if (winner === undefined) {
+          winner = disambiguateHomonym(h.pattern, queryLower);
+          resolvedHomonymCache.set(h.pattern, winner);
+        }
+        if (!winner) {
+          // Ambiguous homonym: keep raw surface term without cross-polluting aliases of wrong homonyms!
+          continue;
+        }
+        if (h.canonical.toLowerCase() !== winner) {
+          continue;
+        }
+      }
+
       matchedCanonicalsSet.add(h.canonical);
       if (h.pattern !== h.canonical.toLowerCase()) {
         matchedAliases.push({ alias: h.pattern, canonical: h.canonical });
         expansionTerms.add(h.canonical);
       }
-      // Also expand canonical -> aliases so lore entries keyed only by alias trigger too
+      // Also expand canonical -> non-homonym aliases so lore entries keyed only by alias trigger too
       for (const al of getAliases(h.canonical)) {
-        if (al.toLowerCase() !== h.pattern) {
+        const alLow = al.toLowerCase();
+        if (alLow !== h.pattern && !homonyms.has(alLow)) {
           expansionTerms.add(al);
         }
       }
     }
 
-    // Salience Coreference Stack: when query contains pronouns and few explicit entities,
+    // Salience Coreference Stack: when query contains pronouns,
     // pull salient entities from the last 2 in-world messages + presentNpcs
     const salienceResolved: string[] = [];
     if (PRONOUN_CUE_RE.test(queryText)) {
       const salient = new Set<string>();
       if (opts?.messages && opts.messages.length > 0) {
-        const recentMsgs = opts.messages
-          .filter((m) => m.customType !== "rp:ooc" && m.customType !== "rp:event" && m.role !== "toolResult")
-          .slice(-4, -1);
+        const filteredMsgs = opts.messages.filter(
+          (m) => m.customType !== "rp:ooc" && m.customType !== "rp:event" && m.role !== "toolResult",
+        );
+        const lastMsg = filteredMsgs[filteredMsgs.length - 1];
+        const lastIsCurrentQuery =
+          filteredMsgs.length > 1 &&
+          lastMsg?.role === "user" &&
+          extractMsgPlain(lastMsg).trim() === queryText.trim();
+        const recentMsgs = lastIsCurrentQuery ? filteredMsgs.slice(-4, -1) : filteredMsgs.slice(-3);
         for (let i = recentMsgs.length - 1; i >= 0; i--) {
           const prevHits = scanEntities(extractMsgPlain(recentMsgs[i]!));
           for (const ent of prevHits) {
@@ -360,7 +546,7 @@ export function buildEntityRegistry(options: {
       }
     }
 
-    const extra = Array.from(expansionTerms).filter((t) => !queryText.toLowerCase().includes(t.toLowerCase()));
+    const extra = Array.from(expansionTerms).filter((t) => !queryLower.includes(t.toLowerCase()));
     const expandedText = extra.length > 0 ? `${queryText}\n${extra.join(" ")}` : queryText;
 
     return {
@@ -371,7 +557,7 @@ export function buildEntityRegistry(options: {
     };
   };
 
-  return {
+  const registry: EntityRegistry = {
     canonicalDisplay,
     aliasToCanonical,
     canonicalToAliases,
@@ -384,4 +570,12 @@ export function buildEntityRegistry(options: {
     extractEntitiesFromText,
     expandQueryForRecall,
   };
+
+  registryCache.set(fp, registry);
+  if (registryCache.size > REGISTRY_CACHE_MAX) {
+    const oldest = registryCache.keys().next().value;
+    if (oldest) registryCache.delete(oldest);
+  }
+
+  return registry;
 }

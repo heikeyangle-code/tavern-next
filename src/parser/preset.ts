@@ -27,6 +27,26 @@ const MARKER_IDENTIFIERS = new Set([
   "chatHistory",
 ]);
 
+/** SillyTavern sampling parameters that are not universally supported across LLM providers. */
+const NON_UNIVERSAL_SAMPLING_FIELDS: Array<{ key: string; label: string }> = [
+  { key: "top_k", label: "top_k" },
+  { key: "top_a", label: "top_a" },
+  { key: "min_p", label: "min_p" },
+  { key: "typical_p", label: "typical_p" },
+  { key: "tfs", label: "tfs" },
+  { key: "rep_pen", label: "rep_pen" },
+  { key: "repetition_penalty", label: "repetition_penalty" },
+  { key: "frequency_penalty", label: "frequency_penalty" },
+  { key: "presence_penalty", label: "presence_penalty" },
+  { key: "mirostat_mode", label: "mirostat_mode" },
+  { key: "mirostat_tau", label: "mirostat_tau" },
+  { key: "mirostat_eta", label: "mirostat_eta" },
+  { key: "smoothing_factor", label: "smoothing_factor" },
+  { key: "xtc_threshold", label: "xtc_threshold" },
+  { key: "xtc_probability", label: "xtc_probability" },
+  { key: "dry_multiplier", label: "dry_multiplier" },
+];
+
 function normalizeRole(raw: unknown): "system" | "user" | "assistant" {
   if (raw === "user" || raw === "assistant" || raw === "system") return raw;
   return "system";
@@ -98,19 +118,24 @@ export function compileSillyTavernPreset(
 
   const zone1Prompts: CompiledPresetPrompt[] = [];
   const zone3Prompts: CompiledPresetPrompt[] = [];
+  const skippedMarkerOrder: string[] = [];
   let seenChatHistory = false;
   let strippedCount = 0;
 
   orderedEntries.forEach((entry, idx) => {
     if (entry.identifier === "chatHistory") {
       seenChatHistory = true;
+      skippedMarkerOrder.push(entry.identifier);
       return;
     }
     if (!entry.enabled) return;
 
     const promptObj = byId.get(entry.identifier);
     if (!promptObj) return;
-    if (promptObj.marker === true || MARKER_IDENTIFIERS.has(entry.identifier)) return;
+    if (promptObj.marker === true || MARKER_IDENTIFIERS.has(entry.identifier)) {
+      skippedMarkerOrder.push(entry.identifier);
+      return;
+    }
 
     const rawContent = typeof promptObj.content === "string" ? promptObj.content : "";
     if (!rawContent.trim()) return;
@@ -147,6 +172,23 @@ export function compileSillyTavernPreset(
       zone3Prompts.push(compiled);
     }
   });
+
+  // Preserve relative markerOrder hints in warnings when ST Prompt Manager markers are skipped
+  if (skippedMarkerOrder.length > 0) {
+    warnings.push(`markerOrder: 已按三区架构接管 ST 标记位 (${skippedMarkerOrder.join(" -> ")})`);
+  }
+
+  // Record sampling fields not universally supported across all LLM providers
+  const nonUniversalSampling: string[] = [];
+  for (const { key, label } of NON_UNIVERSAL_SAMPLING_FIELDS) {
+    const val = optNum(rawJson[key]);
+    if (val !== undefined && val !== 0) {
+      nonUniversalSampling.push(`${label}=${val}`);
+    }
+  }
+  if (nonUniversalSampling.length > 0) {
+    warnings.push(`部分采样参数并非所有模型提供商通用 (${nonUniversalSampling.join(", ")})`);
+  }
 
   // Zone 3 prompts sorted by depth descending (depth=0 sits closest to generation)
   zone3Prompts.sort((a, b) => b.depth - a.depth || a.order - b.order);

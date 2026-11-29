@@ -1,10 +1,16 @@
 /**
  * Physical Era / Milestone Gates (NCP-Bench / TimeChara) & Epistemic Visibility Filter (FANToM).
- * Upgraded with EntityRegistry alias canonicalization so nicknames/epithets never cause false blind spots or secret leaks!
+ * Upgraded with EntityRegistry alias canonicalization + CFSM, Faction, and Inventory gates!
  */
 
 import type { BiTemporalFact, GateCondition, SessionRpState } from "../types.js";
 import type { EntityRegistry } from "../memory/entity-registry.js";
+
+function actorsMatch(a: string, b: string, registry?: EntityRegistry): boolean {
+  if (a.trim().toLowerCase() === b.trim().toLowerCase()) return true;
+  if (registry) return registry.sameEntity(a, b);
+  return false;
+}
 
 export function evaluateGate(
   gate: GateCondition | undefined,
@@ -55,12 +61,8 @@ export function evaluateGate(
       const targetKey = check.key.toLowerCase();
       let matchedVal: number | undefined;
       if (check.actorId) {
-        const targetActor = registry
-          ? registry.resolveCanonical(check.actorId).toLowerCase()
-          : check.actorId.toLowerCase();
         for (const [actor, stats] of Object.entries(state.stats)) {
-          const actorNorm = registry ? registry.resolveCanonical(actor).toLowerCase() : actor.toLowerCase();
-          if (actorNorm !== targetActor && actor.toLowerCase() !== check.actorId.toLowerCase()) continue;
+          if (!actorsMatch(actor, check.actorId, registry)) continue;
           for (const [k, v] of Object.entries(stats)) {
             if (k.toLowerCase() === targetKey && typeof v === "number") {
               matchedVal = v;
@@ -83,6 +85,75 @@ export function evaluateGate(
       if (matchedVal === undefined) return false;
       if (check.gte !== undefined && matchedVal < check.gte) return false;
       if (check.lte !== undefined && matchedVal > check.lte) return false;
+    }
+  }
+  if (gate.cfsmChecks && gate.cfsmChecks.length > 0) {
+    for (const check of gate.cfsmChecks) {
+      const targetAxis = check.axis.trim().toLowerCase();
+      const allowedStates = new Set(check.inStates.map((s) => s.trim().toLowerCase()).filter(Boolean));
+      if (!targetAxis || allowedStates.size === 0) continue;
+      let matched = false;
+      for (const [actor, axes] of Object.entries(state.cfsmStates)) {
+        if (check.actorId && !actorsMatch(actor, check.actorId, registry)) continue;
+        for (const [axisKey, rec] of Object.entries(axes)) {
+          if (axisKey.trim().toLowerCase() === targetAxis) {
+            if (allowedStates.has(rec.state.trim().toLowerCase())) {
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (matched) break;
+      }
+      if (!matched) return false;
+    }
+  }
+  if (gate.factionChecks && gate.factionChecks.length > 0) {
+    for (const check of gate.factionChecks) {
+      const targetName = check.name.trim();
+      if (!targetName) continue;
+      let fac = state.factions[targetName];
+      if (!fac) {
+        for (const [fName, fVal] of Object.entries(state.factions)) {
+          if (actorsMatch(fName, targetName, registry)) {
+            fac = fVal;
+            break;
+          }
+        }
+      }
+      if (!fac) return false;
+      if (check.minStanding !== undefined && fac.standing < check.minStanding) return false;
+      if (check.maxStanding !== undefined && fac.standing > check.maxStanding) return false;
+      if (check.minHeat !== undefined && fac.heat < check.minHeat) return false;
+      if (check.maxHeat !== undefined && fac.heat > check.maxHeat) return false;
+    }
+  }
+  if (gate.hasItems && gate.hasItems.length > 0) {
+    const personaName = state.currentPersona?.name ?? "";
+    for (const check of gate.hasItems) {
+      const targetItem = check.item.trim().toLowerCase();
+      if (!targetItem) continue;
+      const minQty = check.minQty ?? 1;
+      let totalQty = 0;
+      for (const [actor, inv] of Object.entries(state.inventory)) {
+        if (check.actorId) {
+          const isPlayerTarget =
+            check.actorId.trim().toLowerCase() === "player" ||
+            (Boolean(personaName) && actorsMatch(check.actorId, personaName, registry));
+          const isPlayerActor =
+            actor.trim().toLowerCase() === "player" ||
+            (Boolean(personaName) && actorsMatch(actor, personaName, registry));
+          if (!(actorsMatch(actor, check.actorId, registry) || (isPlayerTarget && isPlayerActor))) {
+            continue;
+          }
+        }
+        for (const [itemName, qty] of Object.entries(inv)) {
+          if (itemName.trim().toLowerCase() === targetItem && typeof qty === "number" && qty > 0) {
+            totalQty += qty;
+          }
+        }
+      }
+      if (totalQty < minQty) return false;
     }
   }
 

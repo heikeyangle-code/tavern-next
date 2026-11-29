@@ -14,6 +14,8 @@
 import { createHash } from "node:crypto";
 import type { PiContentBlock, PiMessage, PiSessionEntry } from "../types.js";
 import { type Bm25Index, bm25Scores, buildBm25Index, hasPosting, tokenizeBigram } from "./bm25.js";
+import { computeMessageFingerprint } from "../engine/state-replay.js";
+import type { EntityRegistry } from "./entity-registry.js";
 
 export interface CommittedRoundMessage {
   role: "user" | "assistant";
@@ -85,14 +87,24 @@ function isToolCallAssistantMessage(m: PiMessage): boolean {
 }
 
 /** Extract committed story rounds from Pi's session branch (keeping rp:greeting as Turn 0 so turns align with state.turn). */
-export function extractCommittedRounds(branch: PiSessionEntry[]): CommittedRound[] {
+export function extractCommittedRounds(
+  branch: PiSessionEntry[],
+  options?: { hiddenEntryIds?: Set<string>; hiddenFingerprints?: Set<string> },
+): CommittedRound[] {
+  const hiddenIds = options?.hiddenEntryIds;
+  const hiddenFps = options?.hiddenFingerprints;
   const rounds: CommittedRound[] = [];
   let pendingUsers: CommittedRoundMessage[] = [];
   let turnCounter = 0;
 
   for (const e of branch) {
+    if (hiddenIds && typeof e.id === "string" && hiddenIds.has(e.id)) {
+      continue;
+    }
     if (e.type === "message" && e.message) {
       const m = e.message;
+      if (hiddenIds && typeof m.id === "string" && hiddenIds.has(m.id)) continue;
+      if (hiddenFps && hiddenFps.size > 0 && hiddenFps.has(computeMessageFingerprint(m))) continue;
       if (
         m.customType === "rp:ooc" ||
         m.customType === "rp:event" ||
@@ -132,7 +144,11 @@ export function extractCommittedRounds(branch: PiSessionEntry[]): CommittedRound
     if (e.type === "custom_message") {
       if (e.customType !== "rp:greeting" && e.customType !== "rp:rewrite") continue;
       if ((e as { display?: boolean }).display === false && e.customType !== "rp:greeting") continue;
-      const text = extractPlainContent((e as { content?: unknown }).content).trim();
+      const rawContent = (e as { content?: PiMessage["content"] }).content;
+      if (hiddenFps && hiddenFps.size > 0 && rawContent !== undefined && hiddenFps.has(computeMessageFingerprint({ role: "custom", content: rawContent }))) {
+        continue;
+      }
+      const text = extractPlainContent(rawContent).trim();
       if (!text || text.startsWith("[OOC")) continue;
       if (e.customType === "rp:greeting") {
         rounds.push({
@@ -260,6 +276,9 @@ export function recallHistory(options: {
   scope?: HistoryRecallTurnScope;
   cooldowns?: HistoryRecallCooldown[];
   cacheScopeId?: string;
+  hiddenEntryIds?: Set<string>;
+  hiddenFingerprints?: Set<string>;
+  registry?: EntityRegistry;
 }): { result: HistoryRecallResult; nextCooldowns: HistoryRecallCooldown[] } {
   const query = typeof options.query === "string" ? options.query.trim() : "";
   const hasQuery = query.length > 0;
@@ -268,7 +287,10 @@ export function recallHistory(options: {
     throw new Error("历史正文检索必须且只能提供 query 或 turn 之一。");
   }
 
-  const rounds = extractCommittedRounds(options.branch);
+  const rounds = extractCommittedRounds(options.branch, {
+    hiddenEntryIds: options.hiddenEntryIds,
+    hiddenFingerprints: options.hiddenFingerprints,
+  });
   const currentTurn = rounds.reduce((max, r) => Math.max(max, r.turn), 0);
   const activeCooldowns = (options.cooldowns ?? []).filter(
     (c) => currentTurn >= c.at && currentTurn - c.at <= 10,
@@ -316,9 +338,11 @@ export function recallHistory(options: {
     options.scope?.searches.add(searchKey);
 
     const lastRound = rounds[rounds.length - 1];
-    const cacheKey = `${options.cacheScopeId ?? "default"}:${rounds.length}:${lastRound ? roundSignature(lastRound) : "0"}`;
+    const hiddenSig = `${options.hiddenEntryIds?.size ?? 0}:${options.hiddenFingerprints?.size ?? 0}`;
+    const cacheKey = `${options.cacheScopeId ?? "default"}:${rounds.length}:${hiddenSig}:${lastRound ? roundSignature(lastRound) : "0"}`;
     const corpus = getOrBuildCorpus(rounds, cacheKey);
-    const queryTokens = Array.from(new Set(tokenizeBigram(query)));
+    const expandedQuery = options.registry ? options.registry.expandQueryForRecall(query).expandedText : query;
+    const queryTokens = Array.from(new Set(tokenizeBigram(expandedQuery)));
     const scores = bm25Scores(queryTokens, corpus);
     const full = searchable(query);
 
@@ -355,10 +379,10 @@ export function recallHistory(options: {
     };
   }
 
-  // Read mode: by round turn +/- radius
+  // Read mode: by round turn +/- radius (supports Turn 0 greeting!)
   const requested = Number(options.turn);
-  if (!Number.isInteger(requested) || requested < 1) {
-    throw new Error("历史正文轮次必须是大于 0 的整数。");
+  if (!Number.isInteger(requested) || requested < 0) {
+    throw new Error("历史正文轮次必须是非负整数（0 为开场白）。");
   }
   const radius = clampInteger(options.radius, 1, 0, 3);
   const selected = rounds.filter((r) => Math.abs(r.turn - requested) <= radius);

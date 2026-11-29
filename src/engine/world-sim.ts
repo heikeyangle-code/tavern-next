@@ -90,52 +90,78 @@ export function selectDueCommitments(
   return out.slice(0, 6);
 }
 
+const SILENCE_OR_SURVEILLANCE_RE =
+  /(?:窃听|监听|监视|禁声|肃静|不得交谈|隔音|沉默|戒严|密探|surveillance|eavesdrop|silence|quiet|monitored|watched|no\s+talking)/i;
+const WHISPERING_RE = /(?:低语|耳语|私语|密谈|传音|whisper|hushed)/i;
+
 /**
  * Deterministic zero-LLM Epistemic Propagation:
  * When an NPC who witnessed a non-player-only secret shares the current scene with another NPC
- * with whom they have a positive pair bond (tension >= 20), propagate knowledge naturally.
- * NEVER leaks secrets known exclusively by `"player"`.
+ * with whom they have a strong positive pair bond (tension >= 40), propagate knowledge naturally.
+ * Uses EntityRegistry alias matching when available, respects silence/surveillance spatial notes,
+ * and avoids leaking player-related secrets in front of the player unless deeply bonded (>= 70) or whispering.
  */
 export function propagateSecretsOnScene(
   state: SessionRpState,
   commitTx: (tx: RpTxEntry) => void,
+  registry?: EntityRegistry,
 ): number {
   if (state.presentNpcs.length < 2) return 0;
-  let propagated = 0;
+  const spatial = state.spatialNotes ?? "";
+  if (spatial && SILENCE_OR_SURVEILLANCE_RE.test(spatial)) return 0;
 
-  // Build positive bond adjacency among present NPCs
-  const trustedNeighbors = new Map<string, string[]>();
-  const presentMap = new Map(state.presentNpcs.map((n) => [n.toLowerCase(), n]));
+  const same = (a: string, b: string) =>
+    registry ? registry.sameEntity(a, b) : a.trim().toLowerCase() === b.trim().toLowerCase();
+  const personaName = state.currentPersona?.name ?? "";
+  const isPlayerName = (n: string) => {
+    const low = n.trim().toLowerCase();
+    if (low === "player" || low === "user") return true;
+    return Boolean(personaName) && same(n, personaName);
+  };
+  const isWhispering = Boolean(spatial) && WHISPERING_RE.test(spatial);
+
+  // Build positive bond adjacency among present NPCs (threshold: tension >= 40)
+  const trustedNeighbors = new Map<string, Array<{ name: string; tension: number }>>();
+  const findPresent = (actor: string): string | undefined =>
+    state.presentNpcs.find((p) => same(p, actor));
+
   for (const bond of Object.values(state.pairBonds)) {
-    if (bond.tension < 20) continue;
-    const aLow = bond.actorA.toLowerCase();
-    const bLow = bond.actorB.toLowerCase();
-    const aName = presentMap.get(aLow);
-    const bName = presentMap.get(bLow);
-    if (aName && bName) {
-      if (!trustedNeighbors.has(aLow)) trustedNeighbors.set(aLow, []);
-      if (!trustedNeighbors.has(bLow)) trustedNeighbors.set(bLow, []);
-      trustedNeighbors.get(aLow)!.push(bName);
-      trustedNeighbors.get(bLow)!.push(aName);
+    if (bond.tension < 40) continue;
+    const aName = findPresent(bond.actorA);
+    const bName = findPresent(bond.actorB);
+    if (aName && bName && !same(aName, bName)) {
+      const aKey = (registry ? registry.resolveCanonical(aName) : aName).toLowerCase();
+      const bKey = (registry ? registry.resolveCanonical(bName) : bName).toLowerCase();
+      if (!trustedNeighbors.has(aKey)) trustedNeighbors.set(aKey, []);
+      if (!trustedNeighbors.has(bKey)) trustedNeighbors.set(bKey, []);
+      trustedNeighbors.get(aKey)!.push({ name: bName, tension: bond.tension });
+      trustedNeighbors.get(bKey)!.push({ name: aName, tension: bond.tension });
     }
   }
   if (trustedNeighbors.size === 0) return 0;
 
+  let propagated = 0;
   for (const fact of state.facts.values()) {
     if (fact.validUntilTurn !== null || fact.witnessIds === "public") continue;
     if (state.turn - fact.validFromTurn < 2) continue; // Wait at least 2 turns before gossip spreads
-    const witnessLow = new Set(fact.witnessIds.map((w) => w.toLowerCase()));
+
+    const involvesPlayer = fact.entities.some((ent) => isPlayerName(ent));
     const newRecipients: string[] = [];
+
     for (const w of fact.witnessIds) {
-      const wl = w.toLowerCase();
-      if (wl === "player" || wl === (state.currentPersona?.name ?? "").toLowerCase()) continue;
-      const allies = trustedNeighbors.get(wl) ?? [];
+      if (isPlayerName(w)) continue;
+      const wKey = (registry ? registry.resolveCanonical(w) : w).toLowerCase();
+      const allies = trustedNeighbors.get(wKey) ?? [];
       for (const ally of allies) {
-        if (!witnessLow.has(ally.toLowerCase()) && !newRecipients.includes(ally)) {
-          newRecipients.push(ally);
+        if (involvesPlayer && !isWhispering && ally.tension < 70) continue;
+        const alreadyWitness = fact.witnessIds.some((ew) => same(ew, ally.name));
+        const alreadyQueued = newRecipients.some((nr) => same(nr, ally.name));
+        if (!alreadyWitness && !alreadyQueued) {
+          newRecipients.push(ally.name);
         }
       }
     }
+
     if (newRecipients.length > 0) {
       commitTx({
         kind: "fact_spread",
@@ -150,14 +176,20 @@ export function propagateSecretsOnScene(
   return propagated;
 }
 
-/** Select factions with high Heat (>=4) or hostile standing (<=-50) for <rp_drama_beat>. */
+/**
+ * Select factions with high Heat (>=4) or hostile standing (<=-50) for <rp_drama_beat>.
+ * Fires immediately when newly crossed (`state.turn === lastPressureTurn`) and again
+ * once cooldown (`>= 3` turns) has elapsed, rather than going permanently silent.
+ */
 export function selectFactionPressures(state: SessionRpState): FactionStanding[] {
   const out: FactionStanding[] = [];
   for (const f of Object.values(state.factions)) {
-    if (f.lastPressureTurn !== undefined && state.turn - f.lastPressureTurn > 1) continue;
-    if (f.heat >= 4 || f.standing <= -50) {
-      out.push(f);
+    if (f.heat < 4 && f.standing > -50) continue;
+    if (f.lastPressureTurn !== undefined) {
+      const elapsed = state.turn - f.lastPressureTurn;
+      if (elapsed > 0 && elapsed < 3) continue;
     }
+    out.push(f);
   }
   return out.slice(0, 2);
 }

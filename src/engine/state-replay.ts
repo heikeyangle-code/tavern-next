@@ -27,6 +27,13 @@ import { evaluateGate } from "./gates.js";
 import { canonicalizeActorName, canonicalizePairBondActors, sanitizeNpcList } from "./entity-hygiene.js";
 
 export const RP_ENTRY_TYPE = "rp:tx";
+
+/** Canonical symmetric pair-bond key (`a::b`, sorted lowercase). */
+export function makePairBondKey(actorA: string, actorB: string): string {
+  const a = actorA.trim().toLowerCase();
+  const b = actorB.trim().toLowerCase();
+  return a <= b ? `${a}::${b}` : `${b}::${a}`;
+}
 const MAX_AUDIT_LOG = 24;
 
 const auditSeqMap = new WeakMap<SessionRpState, number>();
@@ -867,8 +874,50 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
       state.commitments.set(tx.commitment.id, { ...tx.commitment });
       if (!isUndoTx(tx)) {
         state.lastMeaningfulProgressTurn = state.turn;
+        const falloutNotes: string[] = [];
+        if (tx.commitment.status === "broken" && prev?.status !== "broken") {
+          const hctx = getHygieneCtx(state);
+          const actorCanon = canonicalizeActorName(tx.commitment.actor, hctx) ?? tx.commitment.actor.trim();
+          const targetCanon = canonicalizeActorName(tx.commitment.target, hctx) ?? tx.commitment.target.trim();
+          const bondKey = makePairBondKey(actorCanon, targetCanon);
+          const existingBond = state.pairBonds[bondKey];
+          if (existingBond) {
+            const nextTension = Math.max(-100, Math.min(100, existingBond.tension - 15));
+            const wasExtreme = Math.abs(existingBond.tension) >= 60;
+            const isExtreme = Math.abs(nextTension) >= 60;
+            state.pairBonds[bondKey] = {
+              ...existingBond,
+              tension: nextTension,
+              updatedTurn: state.turn,
+              ...(isExtreme ? { lastCrisisTurn: !wasExtreme || nextTension !== existingBond.tension ? state.turn : (existingBond.lastCrisisTurn ?? state.turn) } : {}),
+            };
+            falloutNotes.push(`关系${existingBond.actorA}↔${existingBond.actorB} -15`);
+          } else {
+            const targetLow = tx.commitment.target.trim().toLowerCase();
+            const actorLow = tx.commitment.actor.trim().toLowerCase();
+            const matchedFacKey = Object.keys(state.factions).find(
+              (fk) => fk.toLowerCase() === targetLow || fk.toLowerCase() === actorLow,
+            );
+            if (matchedFacKey) {
+              const fac = state.factions[matchedFacKey]!;
+              const nextStanding = Math.max(-100, Math.min(100, fac.standing - 10));
+              const nextStance =
+                nextStanding <= -50 ? "敌对" : nextStanding <= -15 ? "戒备" : nextStanding >= 50 ? "盟友" : nextStanding >= 15 ? "友善" : "中立";
+              const nowPressured = fac.heat >= 4 || nextStanding <= -50;
+              state.factions[matchedFacKey] = {
+                ...fac,
+                standing: nextStanding,
+                stance: nextStance,
+                updatedTurn: state.turn,
+                ...(nowPressured ? { lastPressureTurn: state.turn } : {}),
+              };
+              falloutNotes.push(`势力${matchedFacKey} 声望-10`);
+            }
+          }
+        }
+        const suffix = falloutNotes.length > 0 ? ` → ${falloutNotes.join(" · ")}` : "";
         pushAudit(state, {
-          summary: `约定(${tx.commitment.status === "fulfilled" ? "已履约" : tx.commitment.status === "broken" ? "已违约" : "生效"}): ${tx.commitment.actor}→${tx.commitment.promise.slice(0, 18)}`,
+          summary: `约定(${tx.commitment.status === "fulfilled" ? "已履约" : tx.commitment.status === "broken" ? "已违约" : "生效"}): ${tx.commitment.actor}→${tx.commitment.promise.slice(0, 18)}${suffix}`,
           source: state.settlementMode === "tool-assisted" ? "tool" : "sidecar",
           undoTx: prev ? ({ kind: "commitment_upsert", commitment: prev, reason: "undo" } as RpTxEntry) : undefined,
         });
@@ -897,8 +946,9 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
       const heat = Math.max(0, Math.min(6, Math.round(tx.faction.heat)));
       const wasPressured = prev ? (prev.heat >= 4 || prev.standing <= -50) : false;
       const nowPressured = heat >= 4 || standing <= -50;
+      const pressureChanged = !prev || prev.heat !== heat || prev.standing !== standing;
       const lastPressureTurn = nowPressured
-        ? (wasPressured ? (prev?.lastPressureTurn ?? state.turn) : state.turn)
+        ? (!wasPressured || pressureChanged ? state.turn : (prev?.lastPressureTurn ?? state.turn))
         : undefined;
       state.factions[key] = {
         ...tx.faction,
@@ -981,6 +1031,7 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
       for (const m of tx.milestoneUnlocked) {
         state.milestones.add(m);
       }
+      runStoryletCascade(state, true);
       break;
 
     case "profile_apply":
@@ -1070,13 +1121,15 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
     case "pair_bond_upsert": {
       const canon = canonicalizePairBondActors(tx.bond.actorA, tx.bond.actorB, getHygieneCtx(state));
       if (!canon) break;
-      const { id, actorA, actorB } = canon;
+      const { actorA, actorB } = canon;
+      const id = makePairBondKey(actorA, actorB);
       const prev = state.pairBonds[id] ? { ...state.pairBonds[id]! } : undefined;
       const tension = Math.max(-100, Math.min(100, Math.round(tx.bond.tension)));
       const wasExtreme = prev ? Math.abs(prev.tension) >= 60 : false;
       const isExtreme = Math.abs(tension) >= 60;
+      const tensionChanged = !prev || prev.tension !== tension;
       const lastCrisisTurn = isExtreme
-        ? (wasExtreme ? (prev?.lastCrisisTurn ?? state.turn) : state.turn)
+        ? (!wasExtreme || tensionChanged ? state.turn : (prev?.lastCrisisTurn ?? state.turn))
         : undefined;
       state.pairBonds[id] = {
         ...tx.bond,

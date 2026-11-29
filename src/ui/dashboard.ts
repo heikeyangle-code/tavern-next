@@ -44,6 +44,7 @@ import { renderProgressBar } from "./renderers.js";
 import { RP_SHORTCUT_LIST } from "./shortcuts.js";
 import { loadUiPrefs, saveUiPrefs } from "./file-picker.js";
 import { openTuiOverlayDashboard, type OverlayTabIndex } from "./tui-overlay.js";
+import { openPersonaHub } from "./persona-hub.js";
 
 export interface DashboardRuntime {
   getState(): SessionRpState;
@@ -82,6 +83,16 @@ export interface DashboardRuntime {
   pickPreset?(ctx: PiExtensionContext): Promise<void>;
   toggleRawPassthrough?(ctx: PiExtensionContext): Promise<void>;
 }
+
+
+export const DASHBOARD_SECTION_LABELS = {
+  quest: "1. 📜 任务与剧情",
+  characters: "2. 👥 人物与背包",
+  memory: "3. 🧠 记忆与设定",
+  director: "4. 🎬 导演与文风",
+  system: "5. ⚙ 会话、存档与系统",
+  exit: "6. 🚪 退出本会话角色扮演",
+} as const;
 
 const PACING_ZH: Record<PacingMode, string> = {
   relaxed: "舒缓",
@@ -1316,14 +1327,60 @@ async function openLivingWorldManager(rt: DashboardRuntime, ctx: PiExtensionCont
       const idx = opts.indexOf(pick) - 2;
       const ag = agendas[idx];
       if (!ag) continue;
-      const del = await ctx.ui.confirm(`移除「${ag.actorId}」后台日程？`, `${ag.currentActivity}（目标：${ag.goal}）`);
-      if (del) rt.commitTx({ kind: "agenda_delete", actorId: ag.actorId });
+      const act = await ctx.ui.select(`🕰 ${ag.actorId} 后台日程`, [
+        "✏️ 编辑目标、当前动向与倒计时",
+        "🗑 删除此日程",
+        "← 返回",
+      ]);
+      if (!act || act.startsWith("←")) continue;
+      if (act.startsWith("✏️")) {
+        const goalRaw = await ctx.ui.input("TA 的长期或短期目的", ag.goal);
+        if (goalRaw === undefined) continue;
+        const goal = goalRaw.trim() || ag.goal;
+        const activityRaw = await ctx.ui.input("此刻幕后正在做什么", ag.currentActivity);
+        if (activityRaw === undefined) continue;
+        const currentActivity = activityRaw.trim() || ag.currentActivity;
+        const etaRaw = await ctx.ui.input(
+          "预计几轮后抵达/产生波纹（留空不倒计时）",
+          typeof ag.etaTurns === "number" ? String(ag.etaTurns) : "",
+        );
+        if (etaRaw === undefined) continue;
+        const etaStr = etaRaw.trim();
+        const etaTurns = etaStr && /^\d+$/.test(etaStr) ? Number(etaStr) : null;
+        rt.commitTx({ kind: "agenda_upsert", agenda: { ...ag, goal, currentActivity, etaTurns, updatedTurn: s.turn } });
+        ctx.ui.notify(`已更新「${ag.actorId}」后台日程。`, "info");
+      } else if (act.startsWith("🗑")) {
+        const del = await ctx.ui.confirm(`移除「${ag.actorId}」后台日程？`, `${ag.currentActivity}（目标：${ag.goal}）`);
+        if (del) rt.commitTx({ kind: "agenda_delete", actorId: ag.actorId });
+      }
     } else if (pick.startsWith("🕸")) {
       const idx = opts.indexOf(pick) - 2 - agendas.length;
       const bond = bonds[idx];
       if (!bond) continue;
-      const del = await ctx.ui.confirm(`移除 ${bond.actorA}↔${bond.actorB} 关系？`, `${bond.stance} (${bond.tension}) ${bond.note}`);
-      if (del) rt.commitTx({ kind: "pair_bond_delete", id: bond.id });
+      const act = await ctx.ui.select(`🕸 ${bond.actorA} ↔ ${bond.actorB}（${bond.stance} · ${bond.tension}）`, [
+        "✏️ 编辑立场、张力与备注",
+        "🗑 删除此关系",
+        "← 返回",
+      ]);
+      if (!act || act.startsWith("←")) continue;
+      if (act.startsWith("✏️")) {
+        const stanceRaw = await ctx.ui.input("彼此关系立场", bond.stance);
+        if (stanceRaw === undefined) continue;
+        const stance = stanceRaw.trim() || bond.stance;
+        const tensionRaw = await ctx.ui.input("关系张力 (-100 敌对 ~ +100 亲密)", String(bond.tension));
+        if (tensionRaw === undefined) continue;
+        const tension = Number.isFinite(Number(tensionRaw.trim())) ? Number(tensionRaw.trim()) : bond.tension;
+        const noteRaw = await ctx.ui.input("原因或流言备注（可选）", bond.note ?? "");
+        if (noteRaw === undefined) continue;
+        rt.commitTx({
+          kind: "pair_bond_upsert",
+          bond: { ...bond, stance, tension, note: noteRaw.trim(), updatedTurn: s.turn },
+        });
+        ctx.ui.notify(`已更新 ${bond.actorA} ↔ ${bond.actorB} 关系。`, "info");
+      } else if (act.startsWith("🗑")) {
+        const del = await ctx.ui.confirm(`移除 ${bond.actorA}↔${bond.actorB} 关系？`, `${bond.stance} (${bond.tension}) ${bond.note}`);
+        if (del) rt.commitTx({ kind: "pair_bond_delete", id: bond.id });
+      }
     }
   }
 }
@@ -1425,7 +1482,7 @@ export async function openCharactersSection(rt: DashboardRuntime, ctx: PiExtensi
     } else if (pick.startsWith("🕸")) {
       await openLivingWorldManager(rt, ctx);
     } else if (pick.startsWith("🧑")) {
-      await rt.switchPersona(ctx);
+      await openPersonaHub(rt, ctx);
     } else if (pick.startsWith("🎭")) {
       await rt.manageCast(ctx);
     } else if (pick.startsWith("+")) {
@@ -1786,17 +1843,72 @@ export async function openCardKnowledgeInspector(rt: DashboardRuntime, ctx: PiEx
     }
 
     if (pick.startsWith("📑")) {
-      const chOpts = ki.chapters
-        .slice(0, 80)
-        .map((ch, idx) => `${idx + 1}. ${ch.path} (~${ch.tokens}t)`);
-      const chPick = await ctx.ui.select(`📑 全卡章节目录（${ki.chapters.length} 章）`, [...chOpts, "← 返回上一级"]);
-      if (!chPick || chPick.startsWith("←")) continue;
-      const m = /^(\d+)\./.exec(chPick);
-      const ch = m ? ki.chapters[Number(m[1]) - 1] : undefined;
-      if (ch) {
-        const chPassages = ki.passages.filter((p) => p.chapterId === ch.id);
-        const body = chPassages.map((p) => p.text).join("\n\n");
-        ctx.ui.notify(`【${ch.path}】(~${ch.tokens}t)\n${body.slice(0, 1200)}${body.length > 1200 ? "…" : ""}`, "info");
+      let chPage = 0;
+      const pageSize = 20;
+      while (true) {
+        const totalPages = Math.max(1, Math.ceil(ki.chapters.length / pageSize));
+        if (chPage >= totalPages) chPage = totalPages - 1;
+        const slice = ki.chapters.slice(chPage * pageSize, (chPage + 1) * pageSize);
+        const chOpts = slice.map((ch, idx) => `${chPage * pageSize + idx + 1}. ${ch.path} (~${ch.tokens}t)`);
+        const nav: string[] = [];
+        if (chPage > 0) nav.push(`◀ 上一页 (${chPage}/${totalPages})`);
+        if (chPage + 1 < totalPages) nav.push(`▶ 下一页 (${chPage + 2}/${totalPages})`);
+        nav.push("← 返回上一级");
+        const chPick = await ctx.ui.select(
+          `📑 全卡章节目录（${ki.chapters.length} 章 · 第 ${chPage + 1}/${totalPages} 页）`,
+          [...chOpts, ...nav],
+        );
+        if (!chPick || chPick.startsWith("←")) break;
+        if (chPick.startsWith("◀")) { chPage = Math.max(0, chPage - 1); continue; }
+        if (chPick.startsWith("▶")) { chPage = Math.min(totalPages - 1, chPage + 1); continue; }
+        const m = /^(\d+)\./.exec(chPick);
+        const ch = m ? ki.chapters[Number(m[1]) - 1] : undefined;
+        if (ch) {
+          const chPassages = ki.passages.filter((p) => p.chapterId === ch.id);
+          const body = chPassages.map((p) => p.text).join("\n\n");
+          const edited = await editLongText(ctx, `📖 浏览/编辑章节：${ch.path} (~${ch.tokens}t)`, body);
+          if (edited !== undefined && edited.trim() && edited.trim() !== body.trim()) {
+            const doSave = await ctx.ui.confirm("保存章节修改到角色卡？", `将修改写回「${ch.path}」并重建知识库索引？`);
+            if (doSave) {
+              const nextBody = edited.trim();
+              let replaced = false;
+              for (const field of ["description", "personality", "scenario"] as const) {
+                const rawField = card.frozen[field] ?? "";
+                if (body && rawField.includes(body)) {
+                  card.frozen[field] = rawField.replace(body, nextBody);
+                  replaced = true;
+                  break;
+                }
+              }
+              if (!replaced && chPassages.length > 0) {
+                const firstChunk = chPassages[0]!.text;
+                const lastChunk = chPassages[chPassages.length - 1]!.text;
+                for (const field of ["description", "personality", "scenario"] as const) {
+                  const rawField = card.frozen[field] ?? "";
+                  const startIdx = rawField.indexOf(firstChunk);
+                  if (startIdx >= 0) {
+                    const endIdx = rawField.indexOf(lastChunk, startIdx);
+                    if (endIdx >= startIdx) {
+                      card.frozen[field] =
+                        rawField.slice(0, startIdx) + nextBody + rawField.slice(endIdx + lastChunk.length);
+                      replaced = true;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (replaced) {
+                if (persistCardSafely(s.worldDir, card, ctx)) {
+                  rt.reloadRuntime(ctx);
+                  ctx.ui.notify(`✅ 已保存章节「${ch.path}」并重建索引。`, "info");
+                }
+                break;
+              } else {
+                ctx.ui.notify("未能精确定位该章节在原卡中的位置，未覆盖原文本。", "warning");
+              }
+            }
+          }
+        }
       }
       continue;
     }
@@ -1838,23 +1950,83 @@ export async function openCardKnowledgeInspector(rt: DashboardRuntime, ctx: PiEx
     }
 
     if (pick.startsWith("🕸")) {
-      const entOpts = ki.entities.slice(0, 80).map((e, i) => {
-        const al = e.aliases.length > 0 ? ` [${e.aliases.slice(0, 3).join("/")}]` : "";
-        return `${i + 1}. ${e.canonical}${al} (${e.passageIds.length} 处)`;
-      });
-      const ep = await ctx.ui.select(`🕸 全卡实体与别名表（${ki.entities.length} 组）`, [...entOpts, "← 返回上一级"]);
-      if (!ep || ep.startsWith("←")) continue;
-      const m = /^(\d+)\./.exec(ep);
-      const ent = m ? ki.entities[Number(m[1]) - 1] : undefined;
-      if (ent) {
-        const chNames = ent.chapterIds
-          .map((cid) => ki.chapters.find((c) => c.id === cid)?.path)
-          .filter(Boolean)
-          .slice(0, 6);
-        ctx.ui.notify(
-          `实体：${ent.canonical}\n别名：${ent.aliases.join("、") || "无"}\n出场章节：${chNames.join(" / ") || "无"}`,
-          "info",
+      let entPage = 0;
+      const pageSize = 20;
+      while (true) {
+        const customMap = card.worldProfile?.entityAliases ?? {};
+        const totalPages = Math.max(1, Math.ceil(ki.entities.length / pageSize));
+        if (entPage >= totalPages) entPage = totalPages - 1;
+        const slice = ki.entities.slice(entPage * pageSize, (entPage + 1) * pageSize);
+        const entOpts = slice.map((e, i) => {
+          const mergedAliases = Array.from(new Set([...e.aliases, ...(customMap[e.canonical] ?? [])]));
+          const al = mergedAliases.length > 0 ? ` [${mergedAliases.slice(0, 3).join("/")}]` : "";
+          return `${entPage * pageSize + i + 1}. ${e.canonical}${al} (${e.passageIds.length} 处)`;
+        });
+        const nav: string[] = ["+ 手动添加自定义实体别名"];
+        if (entPage > 0) nav.push(`◀ 上一页 (${entPage}/${totalPages})`);
+        if (entPage + 1 < totalPages) nav.push(`▶ 下一页 (${entPage + 2}/${totalPages})`);
+        nav.push("← 返回上一级");
+        const ep = await ctx.ui.select(
+          `🕸 全卡实体与别名表（${ki.entities.length} 组 · 第 ${entPage + 1}/${totalPages} 页）`,
+          [...entOpts, ...nav],
         );
+        if (!ep || ep.startsWith("←")) break;
+        if (ep.startsWith("◀")) { entPage = Math.max(0, entPage - 1); continue; }
+        if (ep.startsWith("▶")) { entPage = Math.min(totalPages - 1, entPage + 1); continue; }
+        if (ep.startsWith("+")) {
+          const canonRaw = await ctx.ui.input("规范实体名称", "");
+          if (!canonRaw?.trim()) continue;
+          const canon = canonRaw.trim();
+          const aliasRaw = await ctx.ui.input("新增别名/绰号（逗号分隔）", (customMap[canon] ?? []).join(", "));
+          if (aliasRaw === undefined) continue;
+          const parsedAliases = aliasRaw.split(/[,，、]+/).map((x) => x.trim()).filter(Boolean);
+          if (!card.worldProfile) {
+            ctx.ui.notify("当前卡尚未建立 WorldProfile，请先运行 /rp analyze 或重新导入。", "warning");
+            continue;
+          }
+          card.worldProfile.entityAliases = { ...customMap, [canon]: parsedAliases };
+          if (persistCardSafely(s.worldDir, card, ctx)) rt.reloadRuntime(ctx);
+          ctx.ui.notify(`已更新「${canon}」别名：${parsedAliases.join("、") || "已清空"}`, "info");
+          continue;
+        }
+        const m = /^(\d+)\./.exec(ep);
+        const ent = m ? ki.entities[Number(m[1]) - 1] : undefined;
+        if (ent) {
+          const mergedAliases = Array.from(new Set([...ent.aliases, ...(customMap[ent.canonical] ?? [])]));
+          const chNames = ent.chapterIds
+            .map((cid) => ki.chapters.find((c) => c.id === cid)?.path)
+            .filter(Boolean)
+            .slice(0, 6);
+          const sub = await ctx.ui.select(
+            `🕸 ${ent.canonical}（别名：${mergedAliases.join("、") || "无"}）`,
+            [
+              "✏️ 添加 / 编辑自定义别名",
+              `📖 查看出场章节（${chNames.length} 章）`,
+              "← 返回实体列表",
+            ],
+          );
+          if (!sub || sub.startsWith("←")) continue;
+          if (sub.startsWith("✏️")) {
+            const aliasRaw = await ctx.ui.input(
+              `编辑「${ent.canonical}」自定义别名（逗号分隔）`,
+              (customMap[ent.canonical] ?? ent.aliases).join(", "),
+            );
+            if (aliasRaw === undefined) continue;
+            const parsedAliases = aliasRaw.split(/[,，、]+/).map((x) => x.trim()).filter(Boolean);
+            if (card.worldProfile) {
+              card.worldProfile.entityAliases = { ...customMap, [ent.canonical]: parsedAliases };
+              if (persistCardSafely(s.worldDir, card, ctx)) rt.reloadRuntime(ctx);
+              ctx.ui.notify(`已保存「${ent.canonical}」自定义别名。`, "info");
+            } else {
+              ctx.ui.notify("当前卡暂无 WorldProfile，无法保存自定义别名。", "warning");
+            }
+          } else if (sub.startsWith("📖")) {
+            ctx.ui.notify(
+              `实体：${ent.canonical}\n别名：${mergedAliases.join("、") || "无"}\n出场章节：${chNames.join(" / ") || "无"}`,
+              "info",
+            );
+          }
+        }
       }
     }
   }
@@ -2057,7 +2229,7 @@ export async function openLoreManager(rt: DashboardRuntime, ctx: PiExtensionCont
 export async function openNotesAndPacing(rt: DashboardRuntime, ctx: PiExtensionContext): Promise<"back" | "close"> {
   while (true) {
     const s = rt.getState();
-    const antiGodmoding = Boolean((s as SessionRpState & { antiGodmoding?: boolean }).antiGodmoding);
+    const antiGodmoding = (s as SessionRpState & { antiGodmoding?: boolean }).antiGodmoding !== false;
     const options = [
       "+ 新增导演指令",
       ...s.notes.map(
@@ -2082,9 +2254,7 @@ export async function openNotesAndPacing(rt: DashboardRuntime, ctx: PiExtensionC
     } else if (pick.startsWith("🚫")) {
       await rt.banPhrases?.(ctx);
       continue;
-    } else if (pick.startsWith("✂️")) {
-      await rt.rewriteLast?.(ctx);
-      return "close";
+
     } else if (pick.startsWith("🎚")) {
       const p = await ctx.ui.select("选择叙事节奏", [
         "舒缓 — 细腻氛围与日常互动",
@@ -2109,10 +2279,7 @@ export async function openNotesAndPacing(rt: DashboardRuntime, ctx: PiExtensionC
       ctx.ui.notify(`回合末行动选项（CYOA）已${next ? "开启（每轮末尾附 3–4 条差异化行动选项，仍可自由输入）" : "关闭"}`, "info");
     } else if (pick.startsWith("🛡")) {
       await rt.toggleAntiGodmoding?.(ctx);
-    } else if (pick.startsWith("💾")) {
-      await rt.exportWorldSave?.(ctx);
-    } else if (pick.startsWith("📂")) {
-      await rt.importWorldSave?.(ctx);
+
     } else if (pick.startsWith("⚡")) {
       await rt.openQuickReplies(ctx);
       return "close";
@@ -2164,6 +2331,8 @@ async function openXRayAndAuditSection(rt: DashboardRuntime, ctx: PiExtensionCon
 
     const pick = await ctx.ui.select("🔎 上下文透视与撤销", [
       `🔎 输出上下文透视卡片（${summaryLine}）`,
+      ...(xray && xray.recalled.length > 0 ? [`📊 查看本轮召回打分明细（${xray.recalled.length} 条）`] : []),
+      "🔍 诊断某条目为何未召回",
       `↩ 查看状态变更并撤销（可撤销 ${undoable} 条）`,
       "← 返回上一级",
     ]);
@@ -2172,6 +2341,65 @@ async function openXRayAndAuditSection(rt: DashboardRuntime, ctx: PiExtensionCon
     if (pick.startsWith("🔎")) {
       await rt.openXRay(ctx);
       return "close";
+    }
+    if (pick.startsWith("📊") && xray) {
+      const detailLines = xray.recalled.map((r, i) => {
+        const sb = r.scoreBreakdown;
+        const parts = sb
+          ? [
+              sb.direct ? `直击:${sb.direct}` : null,
+              sb.bm25 ? `BM25:${sb.bm25}` : null,
+              sb.ppr ? `PPR:${sb.ppr}` : null,
+              sb.semantic ? `语义:${sb.semantic}` : null,
+            ].filter(Boolean)
+          : [];
+        const bd = parts.length > 0 ? ` [${parts.join(" · ")}]` : "";
+        return `${i + 1}. ${r.title} (总分:${r.score}${bd} · ~${r.tokens}t)`;
+      });
+      await editLongText(ctx, `📊 本轮召回打分明细 (T${xray.turn})`, detailLines.join("\n"));
+      continue;
+    }
+    if (pick.startsWith("🔍")) {
+      const q = (await ctx.ui.input("输入世界书条目标题或关键词进行召回诊断", ""))?.trim();
+      if (!q) continue;
+      const qLow = q.toLowerCase();
+      const allLore = getAllLore(rt);
+      const matches = allLore.filter(
+        (e) => e.title.toLowerCase().includes(qLow) || e.keys.some((k) => k.toLowerCase().includes(qLow)),
+      );
+      if (matches.length === 0) {
+        ctx.ui.notify(`未在世界书中找到匹配「${q}」的条目。`, "warning");
+        continue;
+      }
+      const card = rt.getCard();
+      const reg = card ? buildEntityRegistry({ card, extraCastCards: rt.getExtraCastCards(), state: s }) : undefined;
+      const recalledMap = new Map((xray?.recalled ?? []).map((r) => [r.id, r]));
+      const gatedSet = new Set((xray?.gatedOut ?? []).map((g) => g.id));
+      const droppedMap = new Map((xray?.budgetDropped ?? []).map((d) => [d.id, d]));
+      const diagLines = matches.slice(0, 8).map((e) => {
+        const reasons: string[] = [];
+        const effEnabled = s.loreOverrides[e.id] ?? e.enabled;
+        if (!effEnabled) reasons.push("已停用 (enabled=false)");
+        if (e.manualRecallOnly) reasons.push("仅支持手动检索 (manualRecallOnly)");
+        if (!evaluateGate(e.gate, s, reg) || gatedSet.has(e.id)) reasons.push("被防剧透门禁拦截 (gate未满足)");
+        if ((s.workingContextMutes?.[e.id] ?? 0) > 0) reasons.push(`被临时静音屏蔽 (剩${s.workingContextMutes?.[e.id] ?? 0}轮)`);
+        if ((s.loreCooldown?.[e.id] ?? 0) > 0) reasons.push(`处于冷却期 (剩${s.loreCooldown[e.id]}轮)`);
+        const dropped = droppedMap.get(e.id);
+        if (dropped) reasons.push(`超出世界书预算被裁切 (~${dropped.tokens}t)`);
+        const hit = recalledMap.get(e.id);
+        if (hit) {
+          const sb = hit.scoreBreakdown;
+          const bd = sb
+            ? ` [直击:${sb.direct ?? 0} BM25:${sb.bm25 ?? 0} PPR:${sb.ppr ?? 0} 语义:${sb.semantic ?? 0}]`
+            : "";
+          reasons.push(`✅ 本轮已召回 (分:${hit.score}${bd})`);
+        } else if (reasons.length === 0) {
+          reasons.push(`未命中本轮关键词/图谱扩散（触发词：${e.keys.slice(0, 5).join("、") || "无"}）`);
+        }
+        return `• ${e.title}：${reasons.join("；")}`;
+      });
+      await editLongText(ctx, `🔍 召回诊断：${q}`, diagLines.join("\n"));
+      continue;
     }
     if (pick.startsWith("↩")) {
       await rt.undoLast(ctx, false);
@@ -2323,7 +2551,7 @@ async function dispatchOverlayAction(rt: DashboardRuntime, ctx: PiExtensionConte
       await rt.skipScene(ctx);
       return false;
     case "char:persona":
-      await rt.switchPersona(ctx);
+      await openPersonaHub(rt, ctx);
       return true;
     case "char:cast":
       await rt.manageCast(ctx);
@@ -2814,13 +3042,13 @@ export async function openRpDashboard(
     ].filter(Boolean).join(" · ") || "查看/设定目标";
     const kbLabel = card?.knowledgeIndex ? ` · ${card.knowledgeIndex.chapters.length}章` : "";
     const choice = await ctx.ui.select(title, [
-      `1. 📜 任务与剧情（${questSummary} · ${locShort}）`,
-      `2. 👥 人物与背包（马甲：${personaShort} · 契约 ${activeCommitCount}）`,
-      `3. 🧠 记忆与设定（世界书 ${getAllLore(rt).length}${kbLabel} · 事实 ${activeFactsList.length}）`,
-      `4. 🎬 导演与文风（节奏：${PACING_ZH[s.pacingMode]}${s.cyoaChoices ? " · CYOA开" : ""}${s.notes.length ? ` · 指令 ${s.notes.length}` : ""}）`,
-      `5. ⚙ 会话、存档与系统（建档 · 存档 · 预算 ${s.loreTokenBudget}t）`,
+      `${DASHBOARD_SECTION_LABELS.quest}（${questSummary} · ${locShort}）`,
+      `${DASHBOARD_SECTION_LABELS.characters}（马甲：${personaShort} · 契约 ${activeCommitCount}）`,
+      `${DASHBOARD_SECTION_LABELS.memory}（世界书 ${getAllLore(rt).length}${kbLabel} · 事实 ${activeFactsList.length}）`,
+      `${DASHBOARD_SECTION_LABELS.director}（节奏：${PACING_ZH[s.pacingMode]}${s.cyoaChoices ? " · CYOA开" : ""}${s.notes.length ? ` · 指令 ${s.notes.length}` : ""}）`,
+      `${DASHBOARD_SECTION_LABELS.system}（建档 · 存档 · 预算 ${s.loreTokenBudget}t）`,
       ...(lastUndoable ? [`↩ 撤销上次变更（${clipChars(formatUndoSummary(lastUndoable.summary), 20)}）`] : []),
-      "6. 🚪 退出本会话角色扮演",
+      DASHBOARD_SECTION_LABELS.exit,
     ]);
 
     if (!choice || choice.startsWith("✕")) return;

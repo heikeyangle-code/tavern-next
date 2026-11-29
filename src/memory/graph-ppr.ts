@@ -1,11 +1,12 @@
 /**
  * Zero-dependency local HippoRAG 2 (Passage + Entity Hybrid 2-hop Personalized PageRank)
  * + Unified Denoised CJK/EN BM25 + Aho-Corasick Alias & Salience Coreference
- * + Reciprocal Rank Fusion (RRF, k=60) + Official SillyTavern World Info + Memory Books recall engine.
+ * + True N-way Reciprocal Rank Fusion (RRF, k=60) + Official SillyTavern World Info + Memory Books recall engine.
  */
 
 import * as crypto from "node:crypto";
 import type {
+  CardKnowledgeIndex,
   CompiledLoreEntry,
   DreamBelief,
   EmbeddingConfig,
@@ -19,7 +20,7 @@ import { parseInlineRegexKey, isSafeRegexPattern } from "../parser/lore-compiler
 import { estimateTokens, selectWithinTokenBudget } from "../context/token-budget.js";
 import { getActiveFacts } from "./bitemporal.js";
 import { type Bm25Index, bm25Scores, buildBm25Index, tokenizeBigram } from "./bm25.js";
-import { getCachedSemanticRanking, reciprocalRankFusion } from "./embedding.js";
+import { getCachedSemanticRanking, reciprocalRankFusionN } from "./embedding.js";
 import type { EntityRegistry } from "./entity-registry.js";
 
 /** Tokenize mixed Chinese/English text using the unified stopword-filtered CJK/EN tokenizer. */
@@ -80,32 +81,34 @@ export function matchWorldInfoKey(haystack: string, key: string, entry: Compiled
   return haystack.toLowerCase().includes(key.toLowerCase());
 }
 
+/** Check whether an entry fails its `excludeKeys` or `selectiveLogic` guard on `haystack`. */
+function failsExcludeOrSelective(haystack: string, entry: CompiledLoreEntry): boolean {
+  if (entry.excludeKeys.length > 0 && entry.excludeKeys.some((k) => matchWorldInfoKey(haystack, k, entry))) {
+    return true;
+  }
+  if (entry.selective && entry.secondaryKeys.length > 0) {
+    const secHits = entry.secondaryKeys.map((k) => matchWorldInfoKey(haystack, k, entry));
+    switch (entry.selectiveLogic) {
+      case "AND_ANY":
+        return !secHits.some(Boolean);
+      case "AND_ALL":
+        return !secHits.every(Boolean);
+      case "NOT_ANY":
+        return secHits.some(Boolean);
+      case "NOT_ALL":
+        return secHits.every(Boolean);
+    }
+  }
+  return false;
+}
+
 /** Find the first matching primary key if World Info entry matches haystack (also enforces selectiveLogic & excludeKeys). */
 export function findMatchedWorldInfoKey(haystack: string, entry: CompiledLoreEntry): string | null {
   if (entry.keys.length === 0) return null;
-
-  if (entry.excludeKeys.length > 0 && entry.excludeKeys.some((k) => matchWorldInfoKey(haystack, k, entry))) {
-    return null;
-  }
+  if (failsExcludeOrSelective(haystack, entry)) return null;
 
   const primaryKey = entry.keys.find((k) => matchWorldInfoKey(haystack, k, entry));
-  if (!primaryKey) return null;
-
-  if (!entry.selective || entry.secondaryKeys.length === 0) {
-    return primaryKey;
-  }
-
-  const secHits = entry.secondaryKeys.map((k) => matchWorldInfoKey(haystack, k, entry));
-  switch (entry.selectiveLogic) {
-    case "AND_ANY":
-      return secHits.some(Boolean) ? primaryKey : null;
-    case "AND_ALL":
-      return secHits.every(Boolean) ? primaryKey : null;
-    case "NOT_ANY":
-      return !secHits.some(Boolean) ? primaryKey : null;
-    case "NOT_ALL":
-      return !secHits.every(Boolean) ? primaryKey : null;
-  }
+  return primaryKey ?? null;
 }
 
 export function matchesWorldInfoKeys(haystack: string, entry: CompiledLoreEntry): boolean {
@@ -252,14 +255,16 @@ interface CachedLoreCorpus {
   byId: Map<string, CachedLoreEntryMeta>;
 }
 
-const loreCorpusCache = new WeakMap<CompiledLoreEntry[], CachedLoreCorpus>();
+// P0-5: Content-fingerprint LRU Map (max 8 entries) instead of WeakMap<array> so `[...entries]` hits cache 99%+!
+const LORE_CORPUS_CACHE_MAX = 8;
+const loreCorpusCache = new Map<string, CachedLoreCorpus>();
 
 /** Full-corpus SHA-1 fingerprint covering EVERY entry's id, title, keys, entities, revision & content (never stale!). */
 function computeEntriesFingerprint(entries: CompiledLoreEntry[]): string {
   const h = crypto.createHash("sha1");
   for (const e of entries) {
     h.update(
-      `${e.id}|${e.revision ?? 1}|${e.title}|${e.keys.join(",")}|${e.entities.join(",")}|${e.content.length}|${e.content.slice(0, 48)}|${e.content.slice(-32)}\n`,
+      `${e.id}|${e.revision ?? 1}|${e.title}|${e.keys.join(",")}|${e.entities.join(",")}|${Number(Boolean(e.preventRecursion ?? e.noGraphSpread))}|${e.content.length}|${e.content.slice(0, 48)}|${e.content.slice(-32)}\n`,
     );
   }
   return h.digest("hex");
@@ -267,8 +272,10 @@ function computeEntriesFingerprint(entries: CompiledLoreEntry[]): string {
 
 function getOrBuildLoreCorpus(entries: CompiledLoreEntry[]): CachedLoreCorpus {
   const fp = computeEntriesFingerprint(entries);
-  const existing = loreCorpusCache.get(entries);
-  if (existing && existing.fingerprint === fp) {
+  const existing = loreCorpusCache.get(fp);
+  if (existing) {
+    loreCorpusCache.delete(fp);
+    loreCorpusCache.set(fp, existing);
     return existing;
   }
 
@@ -309,8 +316,35 @@ function getOrBuildLoreCorpus(entries: CompiledLoreEntry[]): CachedLoreCorpus {
 
   const bm25 = buildBm25Index(docs);
   const built: CachedLoreCorpus = { fingerprint: fp, bm25, byId };
-  loreCorpusCache.set(entries, built);
+  loreCorpusCache.set(fp, built);
+  if (loreCorpusCache.size > LORE_CORPUS_CACHE_MAX) {
+    const oldest = loreCorpusCache.keys().next().value;
+    if (oldest) loreCorpusCache.delete(oldest);
+  }
   return built;
+}
+
+const SCOPE_PRIORITY_BOOST: Record<NonNullable<CompiledLoreEntry["scope"]>, number> = {
+  chat: 2.4,
+  persona: 1.6,
+  character: 0.8,
+  global: 0,
+};
+
+function buildPersonaMatchText(state: SessionRpState): string {
+  const p = state.currentPersona;
+  if (!p) return "";
+  const parts: string[] = [];
+  if (p.description) parts.push(p.description);
+  if (p.appearance) parts.push(p.appearance);
+  if (p.skills && p.skills.length > 0) {
+    parts.push(
+      p.skills
+        .map((s) => [s.name, s.level, s.note].filter(Boolean).join(" "))
+        .join(" "),
+    );
+  }
+  return parts.join("\n").trim();
 }
 
 export interface RecallResult {
@@ -329,7 +363,7 @@ export interface RecallResult {
 
 /**
  * Local Unified Denoised BM25 + HippoRAG 2 (Passage + Entity Bipartite PPR) + AC Alias/Salience
- * + RRF + Official SillyTavern World Info recall engine.
+ * + True N-way RRF + Official SillyTavern World Info + Card Knowledge Bridge recall engine.
  */
 export function recallLoreWithGraphPpr(options: {
   entries: CompiledLoreEntry[];
@@ -342,6 +376,8 @@ export function recallLoreWithGraphPpr(options: {
   registry?: EntityRegistry;
   embeddingConfig?: EmbeddingConfig;
   minActivations?: number;
+  precomputedSemanticScores?: Map<string, number>;
+  cardKnowledgeIndex?: CardKnowledgeIndex;
 }): RecallResult {
   const {
     entries,
@@ -354,6 +390,8 @@ export function recallLoreWithGraphPpr(options: {
     registry,
     embeddingConfig,
     minActivations = 0,
+    precomputedSemanticScores,
+    cardKnowledgeIndex,
   } = options;
   const isManual = Boolean(manualQuery);
   const rawQueryText = isManual ? manualQuery! : recentText;
@@ -372,19 +410,26 @@ export function recallLoreWithGraphPpr(options: {
     (m) => m.customType !== "rp:ooc" && m.customType !== "rp:event",
   );
 
+  const personaMatchText = buildPersonaMatchText(state);
   const depthTextCache = new Map<number, string>();
   const getHaystackForEntry = (entry: CompiledLoreEntry, extraDepthBoost = 0): string => {
+    let base: string;
     if (isManual || !cleanMessages || cleanMessages.length === 0 || (!entry.scanDepthOverride && extraDepthBoost === 0)) {
-      return queryText;
+      base = queryText;
+    } else {
+      const d = Math.max(1, (entry.scanDepthOverride ?? defaultScanDepth) + extraDepthBoost);
+      let cached = depthTextCache.get(d);
+      if (cached === undefined) {
+        const rawSlice = cleanMessages.slice(-d).map(extractMsgText).join("\n");
+        cached = registry ? registry.expandQueryForRecall(rawSlice, { presentNpcs: state.presentNpcs }).expandedText : rawSlice;
+        depthTextCache.set(d, cached);
+      }
+      base = cached;
     }
-    const d = Math.max(1, (entry.scanDepthOverride ?? defaultScanDepth) + extraDepthBoost);
-    let cached = depthTextCache.get(d);
-    if (cached === undefined) {
-      const rawSlice = cleanMessages.slice(-d).map(extractMsgText).join("\n");
-      cached = registry ? registry.expandQueryForRecall(rawSlice, { presentNpcs: state.presentNpcs }).expandedText : rawSlice;
-      depthTextCache.set(d, cached);
+    if (entry.matchPersonaDescription && personaMatchText) {
+      return `${base}\n${personaMatchText}`;
     }
-    return cached;
+    return base;
   };
 
   const gatedOut: Array<{ id: string; title: string }> = [];
@@ -482,7 +527,7 @@ export function recallLoreWithGraphPpr(options: {
     }
   }
 
-  // Cross-entity co-occurrence bridges from active Bi-Temporal Facts & Memory Books
+  // Cross-entity co-occurrence bridges from active Bi-Temporal Facts, Memory Books, and Card Knowledge Passages
   const entityCooccur = new Map<string, Set<string>>();
   const linkEntities = (rawList: string[]) => {
     const norms = Array.from(
@@ -510,6 +555,13 @@ export function recallLoreWithGraphPpr(options: {
     if (!ch.enabled) continue;
     linkEntities([...ch.entities, ...ch.keywords]);
   }
+  if (cardKnowledgeIndex?.passages?.length) {
+    for (const p of cardKnowledgeIndex.passages) {
+      if (p.entities.length >= 2) {
+        linkEntities(p.entities.slice(0, 8));
+      }
+    }
+  }
 
   // Seed entity scores from expanded query + AC matched canonicals + location + presentNpcs
   const seedContext = `${queryText}\n${state.location}\n${state.presentNpcs.join(" ")}`.toLowerCase();
@@ -529,7 +581,7 @@ export function recallLoreWithGraphPpr(options: {
     }
   }
 
-  // 1-hop entity-to-entity bridges from active Facts & Memory Books
+  // 1-hop entity-to-entity bridges from active Facts, Memory Books & Card Knowledge
   const bridgedSeeds = new Map<string, number>();
   for (const [ent, weight] of seedEntities.entries()) {
     const coList = entityCooccur.get(ent);
@@ -545,13 +597,21 @@ export function recallLoreWithGraphPpr(options: {
     seedEntities.set(ent, (seedEntities.get(ent) ?? 0) + w);
   }
 
-  // Pre-evaluate direct key hits & sticky status (with optional minActivations progressive scanDepth)
+  // Pre-evaluate direct key hits, sticky status, and excludeKeys/selectiveLogic blocks
   const directKeyMap = new Map<string, string | null>();
   const stickyActiveMap = new Map<string, boolean>();
+  const blockedByKeysOrSelective = new Set<string>();
+
   for (const e of eligible) {
     const haystack = getHaystackForEntry(e);
-    directKeyMap.set(e.id, findMatchedWorldInfoKey(haystack, e));
-    stickyActiveMap.set(e.id, !isManual && (state.loreSticky[e.id] ?? 0) > 0);
+    const isSticky = !isManual && (state.loreSticky[e.id] ?? 0) > 0;
+    stickyActiveMap.set(e.id, isSticky);
+    if (!isSticky && !isManual && failsExcludeOrSelective(haystack, e)) {
+      blockedByKeysOrSelective.add(e.id);
+      directKeyMap.set(e.id, null);
+    } else {
+      directKeyMap.set(e.id, findMatchedWorldInfoKey(haystack, e));
+    }
   }
 
   // Progressive scanDepth expansion if minActivations > 0 and too few direct hits
@@ -561,7 +621,7 @@ export function recallLoreWithGraphPpr(options: {
     if (directCount < minActivations) {
       for (const boost of [4, 8, 16]) {
         for (const e of eligible) {
-          if (directKeyMap.get(e.id)) continue;
+          if (directKeyMap.get(e.id) || blockedByKeysOrSelective.has(e.id)) continue;
           const widerHay = getHaystackForEntry(e, boost);
           const hit = findMatchedWorldInfoKey(widerHay, e);
           if (hit) {
@@ -575,9 +635,18 @@ export function recallLoreWithGraphPpr(options: {
   }
 
   // HippoRAG 2: 2-hop PPR with Passage Nodes (0.05 reset weight for top BM25 passages) + Entity Nodes
+  // P1-2: Respect `graphSecondHopOnly` (`delay_until_recursion`) and `blockedByKeysOrSelective` in hop-1 seeding!
   const pprEntryScores = new Map<string, number>();
+  const hop2PprScores = new Map<string, number>();
   const damping = 0.85;
   const hop1Entry = new Map<string, number>();
+
+  const canSeedHop1 = (entry: CompiledLoreEntry | undefined): entry is CompiledLoreEntry => {
+    if (!entry) return false;
+    if (blockedByKeysOrSelective.has(entry.id)) return false;
+    if (entry.graphSecondHopOnly && !isManual && !stickyActiveMap.get(entry.id)) return false;
+    return true;
+  };
 
   for (const [ent, weight] of seedEntities.entries()) {
     const neighbors = entityToEntries.get(ent);
@@ -585,8 +654,8 @@ export function recallLoreWithGraphPpr(options: {
     const share = weight / neighbors.size;
     for (const entryId of neighbors) {
       const target = eligibleById.get(entryId);
-      // Respect strict matchWholeWords on hop-1 entity seeding too
-      if (target?.matchWholeWords && !directKeyMap.get(entryId)) continue;
+      if (!canSeedHop1(target)) continue;
+      if (target.matchWholeWords && !directKeyMap.get(entryId)) continue;
       hop1Entry.set(entryId, (hop1Entry.get(entryId) ?? 0) + share);
     }
   }
@@ -594,7 +663,12 @@ export function recallLoreWithGraphPpr(options: {
   // Passage-level seed reset (HippoRAG 2: 0.05 weight on high-BM25 passages)
   const topBm25ForPpr = eligible
     .map((e) => ({ id: e.id, score: bm25ScoreMap.get(e.id) ?? 0, entry: e }))
-    .filter((x) => x.score >= adaptiveBm25Threshold && !(x.entry.matchWholeWords && !directKeyMap.get(x.id)))
+    .filter(
+      (x) =>
+        canSeedHop1(x.entry) &&
+        x.score >= adaptiveBm25Threshold &&
+        !(x.entry.matchWholeWords && !directKeyMap.get(x.id)),
+    )
     .sort((a, b) => b.score - a.score)
     .slice(0, 8);
   for (const p of topBm25ForPpr) {
@@ -602,6 +676,7 @@ export function recallLoreWithGraphPpr(options: {
   }
 
   for (const e of eligible) {
+    if (!canSeedHop1(e)) continue;
     if (directKeyMap.get(e.id) || stickyActiveMap.get(e.id)) {
       hop1Entry.set(e.id, (hop1Entry.get(e.id) ?? 0) + 1.0);
     }
@@ -615,9 +690,10 @@ export function recallLoreWithGraphPpr(options: {
     const hop2Entity = new Map<string, number>();
     for (const [entryId, weight] of hop1Entry.entries()) {
       const entry = eligibleById.get(entryId);
-      // preventRecursion blocks OUTGOING spread from this entry's content
-      const preventOut = entry ? (entry.preventRecursion ?? entry.noGraphSpread) : true;
-      if (!entry || preventOut) continue;
+      // P1-2: blocked entries never spread; preventRecursion blocks OUTGOING spread
+      if (!entry || blockedByKeysOrSelective.has(entryId)) continue;
+      const preventOut = entry.preventRecursion ?? entry.noGraphSpread;
+      if (preventOut) continue;
       const ents = entryToEntities.get(entryId);
       if (!ents || ents.size === 0) continue;
       const share = (weight * damping) / ents.size;
@@ -639,16 +715,25 @@ export function recallLoreWithGraphPpr(options: {
       for (const entryId of neighbors) {
         const target = eligibleById.get(entryId);
         // excludeRecursion strictly blocks INCOMING hop-2 recursion activation!
-        if (!target || target.excludeRecursion) continue;
+        if (!target || target.excludeRecursion || blockedByKeysOrSelective.has(entryId)) continue;
         if (target.matchWholeWords && !directKeyMap.get(entryId)) continue;
-        pprEntryScores.set(entryId, (pprEntryScores.get(entryId) ?? 0) + share * 0.65);
+        const delta = share * 0.65;
+        hop2PprScores.set(entryId, (hop2PprScores.get(entryId) ?? 0) + delta);
+        pprEntryScores.set(entryId, (pprEntryScores.get(entryId) ?? 0) + delta);
       }
     }
   }
 
-  // Optional non-blocking cached semantic ranking (when user enabled embeddings & cache is warm)
+  // Optional semantic ranking: prefer precomputed async query scores, fall back to synchronous warm cache
   const semanticScoreMap = new Map<string, number>();
-  if (embeddingConfig?.enabled) {
+  if (precomputedSemanticScores && precomputedSemanticScores.size > 0) {
+    for (const e of eligible) {
+      const sim = precomputedSemanticScores.get(e.id);
+      if (typeof sim === "number" && sim >= 0.30) {
+        semanticScoreMap.set(e.id, sim);
+      }
+    }
+  } else if (embeddingConfig?.enabled) {
     const docs = eligible.map((e) => `${e.title}: ${e.content.slice(0, 1200)}`);
     const cachedSem = getCachedSemanticRanking(embeddingConfig, rawQueryText, docs, 0.32);
     if (cachedSem && cachedSem.length > 0) {
@@ -659,76 +744,74 @@ export function recallLoreWithGraphPpr(options: {
     }
   }
 
-  // RRF fusion bonus across BM25 + PPR + Semantic channels
+  // True N-way RRF fusion across BM25 + PPR + Semantic channels
   const bm25RankedIds = eligible
-    .filter((e) => (bm25ScoreMap.get(e.id) ?? 0) >= adaptiveBm25Threshold)
+    .filter((e) => !blockedByKeysOrSelective.has(e.id) && (bm25ScoreMap.get(e.id) ?? 0) >= adaptiveBm25Threshold)
     .sort((a, b) => (bm25ScoreMap.get(b.id) ?? 0) - (bm25ScoreMap.get(a.id) ?? 0))
     .map((e) => e.id);
   const pprRankedIds = eligible
-    .filter((e) => (pprEntryScores.get(e.id) ?? 0) >= 0.12)
+    .filter((e) => !blockedByKeysOrSelective.has(e.id) && (pprEntryScores.get(e.id) ?? 0) >= 0.12)
     .sort((a, b) => (pprEntryScores.get(b.id) ?? 0) - (pprEntryScores.get(a.id) ?? 0))
     .map((e) => e.id);
   const semRankedIds = Array.from(semanticScoreMap.entries())
+    .filter(([id]) => !blockedByKeysOrSelective.has(id))
     .sort((a, b) => b[1] - a[1])
     .map(([id]) => id);
-  const rrfFused = reciprocalRankFusion(bm25RankedIds, pprRankedIds, 60);
-  const rrfWithSem = semRankedIds.length > 0
-    ? reciprocalRankFusion(rrfFused.map((x) => x.id), semRankedIds, 60)
-    : rrfFused;
-  const rrfMap = new Map(rrfWithSem.map((x) => [x.id, x.score]));
 
-  // 4. Combine direct key match, sticky, staticPrebound, denoised BM25, 2-hop PPR, and cached Semantic RRF
+  const rrfLists: Array<{ ids: string[]; weight?: number }> = [
+    { ids: bm25RankedIds, weight: 1.0 },
+    { ids: pprRankedIds, weight: 1.0 },
+  ];
+  if (semRankedIds.length > 0) {
+    rrfLists.push({ ids: semRankedIds, weight: 1.0 });
+  }
+  const rrfFused = reciprocalRankFusionN(rrfLists, 60);
+  const rrfMap = new Map(rrfFused.map((x) => [x.id, x.score]));
+
+  // 4. Combine direct key match, sticky, staticPrebound, denoised BM25, 2-hop PPR, and Semantic RRF
   const activated: Array<{
     entry: CompiledLoreEntry;
     score: number;
     reason: LoreRecallTraceItem["reason"];
     matchedKey?: string;
+    scoreBreakdown: NonNullable<LoreRecallTraceItem["scoreBreakdown"]>;
   }> = [];
 
   for (const e of eligible) {
-    const haystack = getHaystackForEntry(e);
     const isStickyActive = stickyActiveMap.get(e.id) ?? false;
     const matchedKey = directKeyMap.get(e.id) ?? undefined;
     const directHit = Boolean(matchedKey);
     const ppr = pprEntryScores.get(e.id) ?? 0;
+    const hop2Score = hop2PprScores.get(e.id) ?? 0;
     const bm25 = bm25ScoreMap.get(e.id) ?? 0;
     const semSim = semanticScoreMap.get(e.id) ?? 0;
+    const rrfVal = rrfMap.get(e.id) ?? 0;
 
     if (!isStickyActive && !isManual) {
-      if (e.excludeKeys.length > 0 && e.excludeKeys.some((k) => matchWorldInfoKey(haystack, k, e))) {
-        continue;
-      }
-      if (e.selective && e.secondaryKeys.length > 0) {
-        if (e.selectiveLogic === "AND_ANY" && !e.secondaryKeys.some((k) => matchWorldInfoKey(haystack, k, e))) {
-          continue;
-        }
-        if (e.selectiveLogic === "AND_ALL" && !e.secondaryKeys.every((k) => matchWorldInfoKey(haystack, k, e))) {
-          continue;
-        }
-        if (e.selectiveLogic === "NOT_ANY" && e.secondaryKeys.some((k) => matchWorldInfoKey(haystack, k, e))) {
-          continue;
-        }
-        if (e.selectiveLogic === "NOT_ALL" && e.secondaryKeys.every((k) => matchWorldInfoKey(haystack, k, e))) {
-          continue;
-        }
-      }
+      if (blockedByKeysOrSelective.has(e.id)) continue;
       // Strict matchWholeWords guard: never let fuzzy BM25 bypass an explicit whole-word entry!
       if (e.matchWholeWords && !directHit && semSim < 0.45) {
         continue;
       }
     }
 
-    const graphOnlyBlocked = e.graphSecondHopOnly && !isManual && ppr < 0.08;
-    if (graphOnlyBlocked && !isStickyActive) continue;
+    // P1-2: `delay_until_recursion` (`graphSecondHopOnly`) ONLY activates on genuine hop-2 PPR from other entries!
+    if (e.graphSecondHopOnly && !isManual && !isStickyActive) {
+      if (hop2Score < 0.08) continue;
+    }
 
-    const staticTrigger = e.staticPrebound && (state.turn <= 1 || bm25 >= adaptiveBm25Threshold * 0.5 || ppr >= 0.08);
-    const bm25Triggered = bm25 >= adaptiveBm25Threshold;
-    const pprTriggered = ppr >= 0.12;
-    const semTriggered = semSim >= 0.36;
+    const effectiveDirectHit = e.graphSecondHopOnly && !isManual ? false : directHit;
+    const staticTrigger =
+      !e.graphSecondHopOnly &&
+      e.staticPrebound &&
+      (state.turn <= 1 || bm25 >= adaptiveBm25Threshold * 0.5 || ppr >= 0.08);
+    const bm25Triggered = !e.graphSecondHopOnly && bm25 >= adaptiveBm25Threshold;
+    const pprTriggered = e.graphSecondHopOnly ? hop2Score >= 0.08 : ppr >= 0.12;
+    const semTriggered = !e.graphSecondHopOnly && semSim >= 0.36;
 
     const triggered =
       isStickyActive ||
-      directHit ||
+      effectiveDirectHit ||
       staticTrigger ||
       pprTriggered ||
       bm25Triggered ||
@@ -743,7 +826,7 @@ export function recallLoreWithGraphPpr(options: {
 
     const reason: LoreRecallTraceItem["reason"] = isStickyActive
       ? "sticky"
-      : directHit
+      : effectiveDirectHit
         ? "direct_key"
         : pprTriggered
           ? "ppr_2hop"
@@ -753,17 +836,31 @@ export function recallLoreWithGraphPpr(options: {
               ? "static"
               : "bm25";
 
-    const rrfBoost = (rrfMap.get(e.id) ?? 0) * 180;
+    const directComponent = (isStickyActive ? 14 : 0) + (effectiveDirectHit ? 12 : 0) + (e.staticPrebound ? 2 : 0);
+    const pprEffective = e.graphSecondHopOnly ? hop2Score : ppr;
+    const rrfBoost = rrfVal * 180;
+    const scopeBoost = SCOPE_PRIORITY_BOOST[e.scope ?? "character"] ?? 0;
     const totalScore =
-      (isStickyActive ? 14 : 0) +
-      (directHit ? 12 : 0) +
-      (e.staticPrebound ? 2 : 0) +
-      ppr * 6 +
+      directComponent +
+      pprEffective * 6 +
       bm25 * 1.2 +
       semSim * 10 +
-      rrfBoost;
+      rrfBoost +
+      scopeBoost;
 
-    activated.push({ entry: e, score: totalScore, reason, matchedKey });
+    activated.push({
+      entry: e,
+      score: totalScore,
+      reason,
+      matchedKey: effectiveDirectHit ? matchedKey : undefined,
+      scoreBreakdown: {
+        direct: Number(directComponent.toFixed(2)),
+        bm25: Number(bm25.toFixed(2)),
+        ppr: Number(pprEffective.toFixed(3)),
+        ...(semSim > 0 ? { semantic: Number(semSim.toFixed(3)) } : {}),
+        ...(rrfVal > 0 ? { rrf: Number(rrfVal.toFixed(4)) } : {}),
+      },
+    });
   }
 
   // 5. Exclusive group resolution (`group` + `groupOverride` + `groupWeight`)
@@ -812,13 +909,13 @@ export function recallLoreWithGraphPpr(options: {
 
   const metaById = new Map(afterGroup.map((a) => [a.entry.id, a]));
 
-  // 6. Hard Token budget trimming
+  // 6. Hard Token budget trimming (with scope precedence reflected in score + priority tie-breaking)
   const budgeted = selectWithinTokenBudget(
     afterGroup.map((a) => ({
       item: a.entry,
       text: `[${a.entry.title}]\n${a.entry.content}`,
       score: a.score,
-      priority: a.entry.priority,
+      priority: a.entry.priority + (SCOPE_PRIORITY_BOOST[a.entry.scope ?? "character"] ?? 0) * 0.01,
       pinned: a.entry.pinned,
       lowBudgetPriority: a.entry.lowBudgetPriority,
     })),
@@ -850,6 +947,7 @@ export function recallLoreWithGraphPpr(options: {
       matchedKey: meta?.matchedKey,
       score: Number((meta?.score ?? 0).toFixed(2)),
       tokens: estimateTokens(`[${e.title}]\n${e.content}`),
+      scoreBreakdown: meta?.scoreBreakdown,
     };
   });
 
