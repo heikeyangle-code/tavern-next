@@ -418,7 +418,7 @@ async function editPersonaFlow(
       `🔒 隐藏秘密 / 认知盲区（${(draft.secrets ?? []).length} 条）`,
       `🎭 伪装与潜伏身份（${disguiseStatus}）`,
       `📚 马甲专属世界书（${(draft.loreEntries ?? []).length} 条）`,
-      ...(card ? [`📌 ${isBound ? "解绑" : "绑定"}当前角色卡「${card.identity.name}」`] : []),
+      ...(card ? [`📌 ${isBound ? "解绑" : "绑定"}当前会话角色卡`] : []),
       `⭐ ${draft.isDefault ? "取消" : "设为"}全局默认马甲`,
       "← 返回马甲中心",
     ]);
@@ -726,7 +726,7 @@ export async function openPersonaHub(rt: PersonaHubRuntime, ctx: PiExtensionCont
       `✏️ 编辑当前马甲「${active.name}」（外貌/口吻/技能/秘密/伪装/世界书）`,
       ...(card ? ["✨ AI 为当前世界生成马甲"] : []),
       "➕ 手动新建马甲",
-      ...(card ? [`🔄 从当前角色卡「${card.identity.name}」转马甲`] : []),
+      ...(card ? ["🔄 从当前会话角色卡转马甲"] : []),
     ];
 
     const options = [...topActions, ...personaRows, "← 返回"];

@@ -226,7 +226,8 @@ test("Complete exit (/rp exit) wipes state, restores coding tools, clears HUD, a
     await h.emit("session_start");
     assert.ok(h.getActiveTools().includes("rp_roll_check"));
     assert.ok(!h.getActiveTools().includes("bash"));
-    assert.ok(h.getStatusRp()?.includes("赛琳"));
+    assert.ok(h.getStatusRp()?.includes("T0"));
+    assert.ok(!h.getStatusRp()?.includes("赛琳"));
 
     // Exit RP via `/rp exit`
     await h.commands.get("rp").handler("exit", h.ctx);
@@ -447,10 +448,14 @@ test("Official Pi SDK contracts: compaction result, getLabel bookmarks, CFSM, re
     const h = createMockPiHarness(tmpDir);
     rpEngineExtension(h.pi);
 
-    // 16 shortcuts registered + 3 message renderers + 6 tools (all defaultActive: false)
-    assert.equal(h.shortcuts.size, 12);
+    // 14 zero-duplication mobile-first shortcuts + 4 message renderers + 7 tools (all defaultActive: false)
+    assert.equal(h.shortcuts.size, 14);
     assert.ok(h.shortcuts.has("alt+r"));
     assert.ok(h.shortcuts.has("alt+e"));
+    assert.ok(h.shortcuts.has("alt+a"));
+    assert.ok(h.shortcuts.has("alt+d"));
+    assert.ok(h.shortcuts.has("alt+x"));
+    assert.ok(h.shortcuts.has("alt+m"));
     assert.ok(h.shortcuts.has("alt+w"));
     assert.ok(h.shortcuts.has("alt+o"));
     assert.equal(h.messageRenderers.size, 4);

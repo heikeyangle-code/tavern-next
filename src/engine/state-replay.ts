@@ -1227,18 +1227,22 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
         } else if (tx.roll.critical === "nat_max") {
           state.sceneTension = Math.min(10, (state.sceneTension ?? 3) + 1);
         }
+        const validDc = typeof tx.roll.dc === "number" && Number.isFinite(tx.roll.dc);
+        if (!validDc && tx.roll.dc !== undefined && state.lastRoll) {
+          state.lastRoll = { ...state.lastRoll, dc: undefined, success: undefined };
+        }
         const badge =
           tx.roll.critical === "nat_max"
             ? "大成功★"
             : tx.roll.critical === "nat_min"
               ? "大失败✖"
-              : tx.roll.success === true
+              : validDc && tx.roll.success === true
                 ? "成功✓"
-                : tx.roll.success === false
+                : validDc && tx.roll.success === false
                   ? "失败✗"
                   : "";
         pushAudit(state, {
-          summary: `🎲 检定 ${tx.roll.expression}→${tx.roll.total}${tx.roll.dc !== undefined ? `/DC${tx.roll.dc}` : ""}${badge ? ` ${badge}` : ""}${tx.roll.reason ? ` (${tx.roll.reason.slice(0, 16)})` : ""}`,
+          summary: `🎲 检定 ${tx.roll.expression}→${tx.roll.total}${validDc ? `/DC${tx.roll.dc}` : ""}${badge ? ` ${badge}` : ""}${tx.roll.reason ? ` (${tx.roll.reason.slice(0, 16)})` : ""}`,
           source: tx.roll.source === "manual" ? "user" : "tool",
         });
       }

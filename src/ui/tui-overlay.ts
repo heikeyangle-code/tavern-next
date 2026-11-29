@@ -294,7 +294,7 @@ function buildRowsForTab(
         { label: `📏 动态世界书 Token 预算：${state.loreTokenBudget} tokens`, actionKey: "set:budget" },
         { label: `🎛 应用预设采样参数 (before_provider_request)：${state.applyPresetSampling ? "● 开启" : "○ 关闭"}`, actionKey: "set:sampling" },
         { label: `🗂 资产库管理（删除角色卡 / 预设 / 玩家马甲）`, actionKey: "set:library" },
-        { label: `🌍 会话总览、导入审计与快捷键速查（${card?.identity.name ?? state.cardSlug ?? "RP"}）`, actionKey: "set:overview" },
+        { label: "🌍 会话总览、导入审计与快捷键速查", actionKey: "set:overview" },
         { label: `🚪 彻底退出本会话 RP 模式`, actionKey: "set:exit" },
       ];
     }
@@ -335,10 +335,7 @@ export function createRpOverlayController(options: {
       const rows = getRows();
       clampSelection(rows);
 
-      const charName = options.card
-        ? options.card.identity.nickname || options.card.identity.name
-        : options.state.cardSlug ?? "RP";
-      const headerMeta = [charName, options.state.era, options.state.worldTimeLabel, `T${options.state.turn}`]
+      const headerMeta = [options.state.era || "世界面板", options.state.worldTimeLabel, `T${options.state.turn}`]
         .filter(Boolean)
         .join(" · ");
 

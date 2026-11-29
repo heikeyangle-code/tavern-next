@@ -72,13 +72,16 @@ export function rollDiceCheck(options: {
           : null
       : null;
 
+  const validDc =
+    typeof options.dc === "number" && Number.isFinite(options.dc) ? options.dc : undefined;
+
   const success =
-    options.dc !== undefined
+    validDc !== undefined
       ? critical === "nat_max"
         ? true
         : critical === "nat_min"
           ? false
-          : total >= options.dc
+          : total >= validDc
       : undefined;
 
   const keepSuffix = keepMode ? `${keepMode}${keepCount}` : "";
@@ -90,7 +93,7 @@ export function rollDiceCheck(options: {
     keptRolls,
     modifier,
     total,
-    dc: options.dc,
+    dc: validDc,
     success,
     critical,
   };

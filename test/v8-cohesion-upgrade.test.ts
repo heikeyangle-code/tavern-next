@@ -221,3 +221,63 @@ test("v8-4: Salience Director MMR diversity, clue: shorthand, broken-commitment 
   );
   assert.ok(encText && encText.includes("左臂负伤"), "Encounter frame projects active mechanical conditions");
 });
+
+// ---------------------------------------------------------------------------
+// v8.3: DCNaN fix, HUD actor-name clamping, & 14-capsule mobile IA hygiene
+// ---------------------------------------------------------------------------
+import { rollDiceCheck } from "../src/engine/dice.js";
+import { buildHudRawLines } from "../src/ui/hud.js";
+import { RP_SHORTCUT_LIST } from "../src/ui/shortcuts.js";
+
+test("v8.3: DCNaN fix — NaN dc is sanitized in dice engine and legacy HUD/replay rendering", () => {
+  const res = rollDiceCheck({ expression: "2d20kl1", dc: Number.NaN });
+  assert.equal(res.dc, undefined);
+  assert.equal(res.success, undefined);
+
+  const valid = rollDiceCheck({ expression: "1d20+20", dc: 15 });
+  assert.equal(valid.dc, 15);
+  assert.equal(valid.success, true);
+
+  const st = createInitialRpState();
+  st.active = true;
+  st.turn = 38;
+  st.presentNpcs = ["老蔡"];
+  st.lastRoll = {
+    turn: 38,
+    expression: "2d20kl1",
+    rolls: [15, 19],
+    keptRolls: [15],
+    modifier: 0,
+    total: 15,
+    dc: Number.NaN,
+    success: false,
+    critical: null,
+    source: "manual",
+  };
+  st.cfsmStates["关东 Redemption：风雪长歌 v3.0"] = {
+    关系: { actorId: "关东 Redemption：风雪长歌 v3.0", axis: "关系", state: "陌生", updatedTurn: 38 },
+    位置: { actorId: "关东 Redemption：风雪长歌 v3.0", axis: "位置", state: "山腰", updatedTurn: 38 },
+  };
+  st.cfsmStates["老蔡"] = {
+    态度: { actorId: "老蔡", axis: "态度", state: "警惕", updatedTurn: 38 },
+  };
+
+  const hudLines = buildHudRawLines(st, null, null);
+  const joined = hudLines.join("\n");
+  assert.ok(!joined.includes("DCNaN"), `HUD must never render DCNaN, got:\n${joined}`);
+  assert.ok(!joined.includes("失败✗"), `HUD must not render false failure for NaN DC, got:\n${joined}`);
+  const cfsmLine = hudLines.find((l: string) => l.includes("心态")) ?? "";
+  assert.ok(cfsmLine.includes("老蔡〔态度:警惕〕"), `Present NPC should be prioritized first in CFSM HUD, got: ${cfsmLine}`);
+  assert.ok(!cfsmLine.includes("风雪长歌 v3.0"), `Long card subtitle/version must be stripped in HUD, got: ${cfsmLine}`);
+});
+
+test("v8.3: 14-capsule mobile IA has unique keys and direct bindings for 行动建议 / 掷骰推演 / 记忆设定 / 世界面板 / 换卡书签", () => {
+  assert.equal(RP_SHORTCUT_LIST.length, 14);
+  const keys = new Set(RP_SHORTCUT_LIST.map((s) => s.key));
+  assert.equal(keys.size, 14, "All 14 shortcut keys must be unique");
+  assert.ok(keys.has("alt+a"), "alt+a 行动建议");
+  assert.ok(keys.has("alt+d"), "alt+d 掷骰/推演");
+  assert.ok(keys.has("alt+x"), "alt+x 记忆设定");
+  assert.ok(keys.has("alt+m"), "alt+m 世界面板");
+  assert.ok(keys.has("alt+r"), "alt+r 换卡/书签");
+});

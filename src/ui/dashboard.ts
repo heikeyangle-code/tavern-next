@@ -1461,12 +1461,12 @@ export async function openCharactersSection(rt: DashboardRuntime, ctx: PiExtensi
     const worldStatsCount = Object.keys(s.stats["world"] ?? {}).length;
 
     const pick = await ctx.ui.select("👥 人物与关系", [
+      `🧑 切换玩家马甲（当前：${s.currentPersona.name}${s.currentPersona.disguise?.active && s.currentPersona.disguise.coverName ? ` · 🎭伪装:${s.currentPersona.disguise.coverName}` : ""}）`,
       ...actorRows,
       ...(worldStatsCount > 0 ? [`🌍 世界全局数值（${worldStatsCount} 项，非人物）`] : []),
       `🧥 外貌、物理状态与空间站位（${Object.keys(s.physicalState).length} 角色${s.spatialNotes ? " · 含站位" : ""}）`,
       `🤝 人物承诺与契约（生效 ${Array.from(s.commitments.values()).filter((c) => c.status === "active").length} / 共 ${s.commitments.size} 条）`,
       `🕸 人物关系网（NPC↔NPC ${Object.keys(s.pairBonds).length} 条 · 后台日程 ${Object.keys(s.npcAgendas).length} 个）`,
-      `🧑 切换玩家马甲（当前：${s.currentPersona.name}）`,
       `🎭 同场共演角色卡管理（当前：${s.activeCharacters.length} 张卡）`,
       "+ 新增其他人物档案",
       "← 返回主面板",
@@ -1810,7 +1810,7 @@ export async function openCardKnowledgeInspector(rt: DashboardRuntime, ctx: PiEx
       : `全文常驻（${ki.totalTokens}t ≤ ${ki.directTokenLimit}t 阈值）`;
 
     const pick = await ctx.ui.select(
-      `🧠 卡体知识库与实体图谱 · ${card.identity.name}`,
+      "🧠 卡体知识库与实体图谱",
       [
         `📊 索引概览：${ki.totalChars} 字 · ~${ki.totalTokens}t · ${ki.chapters.length} 章 · ${ki.entities.length} 实体`,
         `📑 按章节目录浏览全文（共 ${ki.chapters.length} 章）`,
@@ -2421,8 +2421,6 @@ async function openRpgToolsSection(rt: DashboardRuntime, ctx: PiExtensionContext
       `✨ AI 深度建档（${rt.getCard()?.worldProfile?.source === "llm-analyzed" ? "已建档" : "启发式"}）`,
       "💾 导出世界存档快照",
       "📂 导入世界存档快照",
-      "🎲 快捷掷骰检定",
-      "⏳ 幕间世界推演 / 切场景",
       `↩ 查看状态变更并撤销（可撤销 ${undoableCount} 条）`,
       `🖥 状态栏显示（${hudZh}）`,
       `🎛 酒馆预设（${s.presetId ?? "未启用"}）`,
@@ -2463,11 +2461,11 @@ async function openRpgToolsSection(rt: DashboardRuntime, ctx: PiExtensionContext
     } else if (pick.startsWith("🛡")) {
       await rt.toggleRawPassthrough?.(ctx);
     } else if (pick.startsWith("📏")) {
-      const budgetRaw = await ctx.ui.input("动态世界书预算（建议 2000 ~ 16000，最高 24000）", String(s.loreTokenBudget));
+      const budgetRaw = await ctx.ui.input("动态世界书预算（建议 4000 ~ 20000，最高 28000）", String(s.loreTokenBudget));
       if (budgetRaw === undefined) continue;
       const val = Number(budgetRaw.trim());
       if (Number.isFinite(val) && val >= 200) {
-        const clamped = Math.min(24000, Math.round(val));
+        const clamped = Math.min(28000, Math.round(val));
         rt.commitTx({ kind: "config_patch", loreTokenBudget: clamped });
         ctx.ui.notify(`动态世界书预算已调整为 ${clamped}t`, "info");
       }
@@ -2499,13 +2497,22 @@ async function openOverviewAndAudit(rt: DashboardRuntime, ctx: PiExtensionContex
       ? `${(usage.tokens / 1000).toFixed(1)}k / ${Math.round(usage.contextWindow / 1000)}k (${Math.round(usage.percent ?? (usage.tokens / usage.contextWindow) * 100)}%)`
       : null;
 
+  const activeDisguise = s.currentPersona.disguise?.active && s.currentPersona.disguise.coverName
+    ? ` · 伪装:${s.currentPersona.disguise.coverName}`
+    : "";
+  const personaExtras = [
+    s.currentPersona.secrets?.length ? `秘密 ${s.currentPersona.secrets.length}` : "",
+    s.currentPersona.loreEntries?.length ? `专属书 ${s.currentPersona.loreEntries.length}` : "",
+  ].filter(Boolean).join(" · ");
+  const kiSummary = card?.knowledgeIndex
+    ? ` · 知识库 ${card.knowledgeIndex.chapters.length} 章/${card.knowledgeIndex.entities.length} 实体`
+    : "";
   const lines = [
-    `◆ 主角色      ${card ? `${card.identity.name} (${card.specOrigin.toUpperCase()})` : s.cardSlug ?? "未知"}`,
-    `◆ 卡型模式    ${s.archetype}  │  节奏:${s.pacingMode} · 结算:${s.settlementMode} · HUD:${s.hudMode}`,
-    `◆ 后台模型    ${s.sidecarModel || "跟随主对话模型"}  │  世界书预算: ${s.loreTokenBudget}t`,
-    `◆ 玩家马甲    ${s.currentPersona.name}  │  同场共演: ${s.activeCharacters.length} 卡`,
+    `◆ 卡型规格    ${card ? card.specOrigin.toUpperCase() : "RP"} · ${s.archetype}  │  节奏:${PACING_ZH[s.pacingMode]} · 结算:${s.settlementMode} · HUD:${s.hudMode}`,
+    `◆ 后台模型    ${s.sidecarModel || "跟随主对话模型"}  │  动态预算: ${s.loreTokenBudget}t  │  张力: ${s.sceneTension ?? 3}/10`,
+    `◆ 玩家马甲    ${s.currentPersona.name}${activeDisguise}${personaExtras ? `（${personaExtras}）` : ""}  │  同场共演: ${s.activeCharacters.length} 卡`,
     `◆ 场景进度    ${[s.era, s.worldTimeLabel, s.location, `T${s.turn}`].filter(Boolean).join(" · ")}`,
-    `◆ 记忆账本    世界书 ${allLore.length} · 记忆书 ${s.memoryBooks.size} 章 · 事实 ${activeFacts} · 信念 ${s.beliefs.length} · 伏笔 ${openHooks} · 隐藏 ${s.hiddenEntryIds.size} 楼`,
+    `◆ 记忆账本    世界书 ${allLore.length}${kiSummary} · 记忆书 ${s.memoryBooks.size} 章 · 事实 ${activeFacts} · 信念 ${s.beliefs.length} · 伏笔 ${openHooks} · 隐藏 ${s.hiddenEntryIds.size} 楼`,
     ...(usageText ? [`◆ 上下文用量  ${usageText}`] : []),
     ...(card
       ? [
@@ -2718,7 +2725,9 @@ async function openLedgerOverview(rt: DashboardRuntime, ctx: PiExtensionContext)
                   : r.success === false
                     ? "失败✗"
                     : "";
-          return `🎲 最近检定 [T${r.turn}]：${r.expression} → ${r.total}${r.dc !== undefined ? `/DC${r.dc}` : ""}${badge ? ` ${badge}` : ""}（点此再掷）`;
+          const validDc = typeof r.dc === "number" && Number.isFinite(r.dc);
+          const safeBadge = r.critical ? badge : validDc ? badge : "";
+          return `🎲 最近检定 [T${r.turn}]：${r.expression} → ${r.total}${validDc ? `/DC${r.dc}` : ""}${safeBadge ? ` ${safeBadge}` : ""}（点此再掷）`;
         })()
       : null;
 
@@ -3028,22 +3037,26 @@ export async function openRpDashboard(
     const activeStoryCount = Array.from(s.storylets.values()).filter((st) => st.status === "triggered" || st.status === "armed").length;
     const openClockCount = Object.values(s.clocks).filter((c) => !c.completed).length;
     const activeFactsList = getActiveFacts(s);
-    const title = `◆ ${[card?.identity.name ?? s.cardSlug ?? "RP", s.era, s.worldTimeLabel, `T${s.turn}`].filter(Boolean).join(" · ")}`;
-    const activeFlagsCount = Object.values(s.flags).filter(Boolean).length;
+    const titleMeta = [s.era, s.worldTimeLabel, `T${s.turn}`].filter(Boolean).join(" · ");
+    const title = `📊 世界面板 · ${titleMeta}`;
     const lastUndoable = s.auditLog.filter((r) => Boolean(r.undoTx)).at(-1);
     const locShort = clipChars((s.location || "未设定").replace(/[（(][^）)]*[）)]/g, "").trim() || "未设定", 12);
-    const personaShort = clipChars(s.currentPersona.name, 12);
+    const personaShort = clipChars(s.currentPersona.name, 10);
+    const disguiseShort = s.currentPersona.disguise?.active && s.currentPersona.disguise.coverName
+      ? `·🎭${clipChars(s.currentPersona.disguise.coverName, 6)}`
+      : "";
     const questSummary = [
       s.sceneObjective ? "目标" : "",
       activeCommitCount ? `契约 ${activeCommitCount}` : "",
       activeStoryCount ? `剧情 ${activeStoryCount}` : "",
       openClockCount ? `时钟 ${openClockCount}` : "",
       openHooks ? `伏笔 ${openHooks}` : "",
+      (s.sceneTension ?? 3) >= 6 ? `张力 ${s.sceneTension}/10` : "",
     ].filter(Boolean).join(" · ") || "查看/设定目标";
     const kbLabel = card?.knowledgeIndex ? ` · ${card.knowledgeIndex.chapters.length}章` : "";
     const choice = await ctx.ui.select(title, [
       `${DASHBOARD_SECTION_LABELS.quest}（${questSummary} · ${locShort}）`,
-      `${DASHBOARD_SECTION_LABELS.characters}（马甲：${personaShort} · 契约 ${activeCommitCount}）`,
+      `${DASHBOARD_SECTION_LABELS.characters}（马甲：${personaShort}${disguiseShort} · 契约 ${activeCommitCount}）`,
       `${DASHBOARD_SECTION_LABELS.memory}（世界书 ${getAllLore(rt).length}${kbLabel} · 事实 ${activeFactsList.length}）`,
       `${DASHBOARD_SECTION_LABELS.director}（节奏：${PACING_ZH[s.pacingMode]}${s.cyoaChoices ? " · CYOA开" : ""}${s.notes.length ? ` · 指令 ${s.notes.length}` : ""}）`,
       `${DASHBOARD_SECTION_LABELS.system}（建档 · 存档 · 预算 ${s.loreTokenBudget}t）`,

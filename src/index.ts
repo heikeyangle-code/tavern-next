@@ -87,8 +87,8 @@ import {
   actionXRay,
   bindCardToCurrentSession,
 } from "./ui/actions.js";
-import { makeDashboardRuntime, openRpMenu, registerRpCommands } from "./ui/commands.js";
-import { openCardKnowledgeInspector, openCharactersSection, openNotesAndPacing, openQuestBoard, openRpDashboard } from "./ui/dashboard.js";
+import { makeDashboardRuntime, openPlayActionsMenu, openRpMenu, registerRpCommands } from "./ui/commands.js";
+import { openCardKnowledgeInspector, openCharactersSection, openMemoryBookSection, openNotesAndPacing, openQuestBoard, openRpDashboard } from "./ui/dashboard.js";
 import { registerRpShortcuts } from "./ui/shortcuts.js";
 
 function extractMessageText(msg: PiMessage | undefined): string {
@@ -519,14 +519,16 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     description: "Bind a compiled character card slug immediately in this session",
   });
 
-  // Register 18 ergonomic, terminal-safe shortcuts
+  // Register 14 zero-duplication, mobile-first shortcuts
   registerRpShortcuts(pi, {
     isActive: () => state.active,
     openMenu: (ctx) => openRpMenu(runtime, ctx),
     openDashboard: (ctx) => openRpDashboard(makeDashboardRuntime(runtime), ctx),
     quickReplies: (ctx) => actionQuickReplies(runtime, ctx, ""),
+    openPlayActions: (ctx) => openPlayActionsMenu(runtime, ctx),
     openQuestBoard: (ctx) => openQuestBoard(makeDashboardRuntime(runtime), ctx),
     openCharacters: (ctx) => openCharactersSection(makeDashboardRuntime(runtime), ctx),
+    openMemory: async (ctx) => { await openMemoryBookSection(makeDashboardRuntime(runtime), ctx); },
     openDirector: async (ctx) => { await openNotesAndPacing(makeDashboardRuntime(runtime), ctx); },
     openXRay: (ctx) => actionXRay(runtime, ctx),
     openKnowledge: (ctx) => openCardKnowledgeInspector(makeDashboardRuntime(runtime), ctx),

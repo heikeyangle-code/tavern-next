@@ -43,7 +43,8 @@ test("Universal semantics: plain companion card omits Act I / Day 1 from HUD and
   const statusLine = formatRpStatusLine(state, card);
   assert.equal(statusLine.includes("Act I"), false);
   assert.equal(statusLine.includes("Day 1"), false);
-  assert.equal(statusLine, "◆ 林晚 · T0");
+  assert.equal(statusLine, "◆ T0");
+  assert.equal(statusLine.includes("林晚"), false);
 
   const z3 = buildZone3TransientTail({ card, state, recalledLore: [], recentText: "你好" });
   assert.equal(z3.includes("Act I"), false);

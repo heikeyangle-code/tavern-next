@@ -575,7 +575,21 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
         : undefined,
     lastRoll:
       state.lastRoll && state.turn - state.lastRoll.turn <= 1
-        ? `${state.lastRoll.actor ? `${state.lastRoll.actor} ` : ""}${state.lastRoll.expression}=${state.lastRoll.total}${state.lastRoll.dc !== undefined ? `/DC${state.lastRoll.dc}` : ""}${state.lastRoll.critical === "nat_max" ? " CRITICAL_SUCCESS" : state.lastRoll.critical === "nat_min" ? " CRITICAL_FAILURE" : state.lastRoll.success === true ? " SUCCESS" : state.lastRoll.success === false ? " FAILURE" : ""}${state.lastRoll.reason ? ` (${state.lastRoll.reason})` : ""}`
+        ? (() => {
+            const lr = state.lastRoll!;
+            const validDc = typeof lr.dc === "number" && Number.isFinite(lr.dc);
+            const outcome =
+              lr.critical === "nat_max"
+                ? " CRITICAL_SUCCESS"
+                : lr.critical === "nat_min"
+                  ? " CRITICAL_FAILURE"
+                  : validDc && lr.success === true
+                    ? " SUCCESS"
+                    : validDc && lr.success === false
+                      ? " FAILURE"
+                      : "";
+            return `${lr.actor ? `${lr.actor} ` : ""}${lr.expression}=${lr.total}${validDc ? `/DC${lr.dc}` : ""}${outcome}${lr.reason ? ` (${lr.reason})` : ""}`;
+          })()
         : undefined,
   };
   pushSection(`<rp_state_frame>\n${stableStringify(compactState)}\n</rp_state_frame>`, 1);

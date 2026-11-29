@@ -15,6 +15,7 @@ import type {
   SessionRpState,
 } from "../types.js";
 import { evaluateActiveStorylets } from "../context/zone-builder.js";
+import { isNonCharacterEntity } from "../engine/entity-hygiene.js";
 import {
   createLinesComponent,
   displayWidth,
@@ -50,28 +51,43 @@ function clampSeg(text: string, maxCols: number): string {
   return truncateDisplayLine(clean, maxCols);
 }
 
+function formatHudActorName(actor: string, state: SessionRpState, card: CompiledCard | null): string {
+  if (actor === "player") return clampSeg(state.currentPersona.name, 10);
+  if (card && actor === card.identity.name && card.identity.nickname) {
+    return clampSeg(card.identity.nickname, 10);
+  }
+  let clean = actor.replace(/\s+/g, " ").trim();
+  if (displayWidth(clean) > 12) {
+    // Strip version suffixes and subtitles (e.g. "关东 Redemption：风雪长歌 v3.0" -> "关东 Redemption")
+    const stripped = clean
+      .replace(/\s*v\d+(?:\.\d+)*$/i, "")
+      .split(/[：:·—–|/]/)[0]!
+      .trim();
+    if (stripped) clean = stripped;
+  }
+  return clampSeg(clean, 10);
+}
+
 export function formatRpStatusLine(
   state: SessionRpState,
-  card: CompiledCard | null,
+  _card: CompiledCard | null,
   _xray?: ContextXRaySnapshot | null,
 ): string {
-  const charName = clampSeg(card ? card.identity.nickname || card.identity.name : state.cardSlug ?? "RP", 10);
   const sep = " · ";
   const sepW = displayWidth(sep);
 
-  const head = `◆ ${charName}`;
   const turnSeg = `T${state.turn}`;
   const sidecarFailSeg = getSidecarFailed(state) ? "⚠同步" : null;
 
-  // Priority-ordered optional segments (trimmed by display columns so total stays <= 44 cols)
+  // Priority-ordered scene segments (session name already shows card name, so omit card name here)
   const optionalSegs: string[] = [];
   if (state.encounter) optionalSegs.push(`⚔R${state.encounter.round}`);
   if (state.currentPersona.disguise?.active && state.currentPersona.disguise.coverName) {
     optionalSegs.push(`🎭${clampSeg(state.currentPersona.disguise.coverName, 8)}`);
   }
-  if (state.location) optionalSegs.push(clampSeg(state.location, 12));
-  if (state.worldTimeLabel) optionalSegs.push(clampSeg(state.worldTimeLabel, 10));
-  else if (state.era) optionalSegs.push(clampSeg(state.era, 10));
+  if (state.location) optionalSegs.push(clampSeg(state.location, 16));
+  if (state.worldTimeLabel) optionalSegs.push(clampSeg(state.worldTimeLabel, 12));
+  else if (state.era) optionalSegs.push(clampSeg(state.era, 12));
 
   const condCount = Object.keys(state.conditions).length;
   if (condCount > 0) optionalSegs.push(`⚡${condCount}`);
@@ -82,22 +98,22 @@ export function formatRpStatusLine(
   const openHooks = Array.from(state.foresights.values()).filter((h) => h.status === "open").length;
   if (openHooks > 0) optionalSegs.push(`伏笔:${openHooks}`);
 
-  // Reserve width for mandatory head + turnSeg + optional sidecar failure badge
   const tailSegs = [turnSeg, ...(sidecarFailSeg ? [sidecarFailSeg] : [])];
-  const tailWidth = tailSegs.reduce((acc, s) => acc + sepW + displayWidth(s), 0);
-  let usedWidth = displayWidth(head) + tailWidth;
+  const prefix = "◆ ";
+  const tailWidth = tailSegs.reduce((acc, s, idx) => acc + (idx > 0 ? sepW : 0) + displayWidth(s), 0);
+  let usedWidth = displayWidth(prefix) + tailWidth;
 
-  const chosenMiddle: string[] = [];
+  const chosenLeading: string[] = [];
   for (const seg of optionalSegs) {
     if (!seg) continue;
     const needed = sepW + displayWidth(seg);
     if (usedWidth + needed <= MOBILE_MAX_COLS) {
-      chosenMiddle.push(seg);
+      chosenLeading.push(seg);
       usedWidth += needed;
     }
   }
 
-  const line = [head, ...chosenMiddle, ...tailSegs].join(sep);
+  const line = `${prefix}${[...chosenLeading, ...tailSegs].join(sep)}`;
   return displayWidth(line) <= MOBILE_MAX_COLS ? line : truncateDisplayLine(line, MOBILE_MAX_COLS);
 }
 
@@ -115,17 +131,16 @@ function formatBoundedStat(
   return `${key}:${String(value)}`;
 }
 
-function buildHudRawLines(
+export function buildHudRawLines(
   state: SessionRpState,
   card: CompiledCard | null,
   xray?: ContextXRaySnapshot | null,
 ): string[] {
-  const charName = card ? card.identity.nickname || card.identity.name : state.cardSlug ?? "RP";
   const lines: string[] = [];
 
-  // Split header cleanly across short lines for narrow mobile widths
-  const titleParts = [`╭─ ◆ ${charName}`, state.era, state.worldTimeLabel, `T${state.turn}`].filter(Boolean);
-  lines.push(titleParts.join(" · "));
+  // Split header cleanly across short lines for narrow mobile widths (omit card name; session title already shows it)
+  const headerSegments = [state.era, state.worldTimeLabel, `T${state.turn}`].filter(Boolean);
+  lines.push(`╭─ ◆ ${headerSegments.join(" · ")}`);
 
   const locPart = state.location ? `📍${state.location}` : null;
   const npcPart = state.presentNpcs.length > 0 ? `在场:${state.presentNpcs.join("、")}` : null;
@@ -184,17 +199,18 @@ function buildHudRawLines(
   // Recent dice roll result (shown for current/last turn)
   if (state.lastRoll && state.turn - state.lastRoll.turn <= 1) {
     const r = state.lastRoll;
+    const validDc = typeof r.dc === "number" && Number.isFinite(r.dc);
     const badge =
       r.critical === "nat_max"
         ? "大成功★"
         : r.critical === "nat_min"
           ? "大失败✖"
-          : r.success === true
+          : validDc && r.success === true
             ? "成功✓"
-            : r.success === false
+            : validDc && r.success === false
               ? "失败✗"
               : "";
-    lines.push(`│ 🎲 检定  ${r.expression} → ${r.total}${r.dc !== undefined ? `/DC${r.dc}` : ""}${badge ? ` · ${badge}` : ""}`);
+    lines.push(`│ 🎲 检定  ${r.expression} → ${r.total}${validDc ? `/DC${r.dc}` : ""}${badge ? ` · ${badge}` : ""}`);
   }
 
   // Triggered Storylets (smart adaptive: only shown when at least 1 storylet is live)
@@ -203,14 +219,32 @@ function buildHudRawLines(
     lines.push(`│ 🃏 剧情  ${liveStorylets.slice(0, 2).map((s) => s.title).join(" · ")}`);
   }
 
-  // CFSM states
+  const presentSet = new Set(state.presentNpcs.map((n) => n.toLowerCase()));
+  const rankActor = (actor: string): number => {
+    if (actor === "player") return 1;
+    if (presentSet.has(actor.toLowerCase())) return 0;
+    return 2;
+  };
+
+  // CFSM states (prioritize present NPCs, skip non-character world/card titles when real actors exist)
   const cfsmSnippets: string[] = [];
-  for (const [actor, axes] of Object.entries(state.cfsmStates)) {
+  const rawCfsmEntries = Object.entries(state.cfsmStates);
+  const filteredCfsmEntries = rawCfsmEntries.filter(([actor]) => {
+    if (actor === "player" || presentSet.has(actor.toLowerCase())) return true;
+    if (card && actor === card.identity.name && ((state.archetype === "rpg-sandbox" || state.archetype === "epic-saga" || state.archetype === "ensemble") || isNonCharacterEntity(actor))) {
+      return false;
+    }
+    return true;
+  });
+  const cfsmEntries = (filteredCfsmEntries.length > 0 ? filteredCfsmEntries : rawCfsmEntries).sort(
+    ([a], [b]) => rankActor(a) - rankActor(b),
+  );
+  for (const [actor, axes] of cfsmEntries) {
     const pairs = Object.entries(axes)
       .slice(0, 3)
       .map(([axis, rec]) => `${axis}:${rec.state}`);
     if (pairs.length > 0) {
-      const displayActor = actor === "player" ? state.currentPersona.name : actor;
+      const displayActor = formatHudActorName(actor, state, card);
       cfsmSnippets.push(`${displayActor}〔${pairs.join(" · ")}〕`);
     }
   }
@@ -218,14 +252,15 @@ function buildHudRawLines(
     lines.push(`│ 心态  ${cfsmSnippets.slice(0, 2).join("  ")}`);
   }
 
-  // Stats (bipolar-aware & actor-grouped)
+  // Stats (bipolar-aware & actor-grouped, present NPCs + player prioritized)
   const statSnippets: string[] = [];
-  for (const [actor, stats] of Object.entries(state.stats)) {
+  const statEntries = Object.entries(state.stats).sort(([a], [b]) => rankActor(a) - rankActor(b));
+  for (const [actor, stats] of statEntries) {
     const pairs = Object.entries(stats)
       .slice(0, 4)
       .map(([k, v]) => formatBoundedStat(state, actor, k, v));
     if (pairs.length > 0) {
-      const displayActor = actor === "player" ? state.currentPersona.name : actor;
+      const displayActor = formatHudActorName(actor, state, card);
       statSnippets.push(`${displayActor}〔${pairs.join(" · ")}〕`);
     }
   }

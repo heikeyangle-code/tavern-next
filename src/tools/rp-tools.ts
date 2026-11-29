@@ -209,7 +209,7 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
     renderCall(rawArgs, theme) {
       const args = unwrapNestedArgs(rawArgs);
       const expr = String(args.expression ?? "1d20");
-      const dc = typeof args.dc === "number" ? ` vs DC ${args.dc}` : "";
+      const dc = typeof args.dc === "number" && Number.isFinite(args.dc) ? ` vs DC ${args.dc}` : "";
       const reason = args.reason ? ` · ${String(args.reason)}` : "";
       return createLinesComponent(() => [
         `${styleFg(theme, "accent", "🎲 检定")} ${styleBold(theme, expr)}${dc}${styleDim(theme, reason)}`,
@@ -243,14 +243,14 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
       const rollsStr = d.rolls ? `[${d.rolls.join(",")}]` : "";
       const summary =
         `${styleFg(theme, "accent", "🎲")} ${d.expression ?? ""} → ${styleBold(theme, String(d.total))} ${styleDim(theme, rollsStr)}` +
-        (d.dc !== undefined ? ` / DC ${d.dc}` : "") +
+        (typeof d.dc === "number" && Number.isFinite(d.dc) ? ` / DC ${d.dc}` : "") +
         (badge ? ` · ${styleFg(theme, badge.color, badge.label)}` : "");
       return createLinesComponent(() => [summary]);
     },
     async execute(_id, rawParams, _sig, _onUpdate, ctx) {
       const params = unwrapNestedArgs(rawParams);
       let expr = String(params.expression ?? "1d20").trim();
-      const dc = typeof params.dc === "number" ? params.dc : undefined;
+      const dc = typeof params.dc === "number" && Number.isFinite(params.dc) ? params.dc : undefined;
       const reason = typeof params.reason === "string" ? params.reason : undefined;
       const actor = typeof params.actor === "string" ? params.actor : undefined;
       const statKey = typeof params.stat_key === "string" && params.stat_key.trim() ? params.stat_key.trim() : undefined;

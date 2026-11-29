@@ -178,35 +178,15 @@ export async function openRpMenu(rt: RpRuntimeHandle, ctx: PiExtensionContext): 
       return;
     }
 
-    const card = rt.getCard();
-    const title = `🎭 ${[card?.identity.name ?? state.cardSlug ?? "RP", state.location || state.era, `T${state.turn}`].filter(Boolean).join(" · ")}`;
+    const title = `🎭 换卡与书签 · T${state.turn}`;
     const pick = await ctx.ui.select(title, [
-      "📊 打开世界面板（全部功能）",
-      "💡 生成 3 个行动建议",
-      "⏳ 推演切场 / 跳时间",
-      "🎲 快捷掷骰检定",
       "🔖 剧情书签（保存 / 回溯分叉）",
-      "🎭 换卡 · 开场白 · 导入",
+      "🎭 换卡 · 开场白 · 导入 · 建档",
+      "💾 世界存档快照 · 导出小说",
       "🚪 退出本会话角色扮演",
     ]);
     if (!pick) return;
 
-    if (pick.startsWith("📊")) {
-      await openRpDashboard(makeDashboardRuntime(rt), ctx);
-      return;
-    }
-    if (pick.startsWith("💡")) {
-      await actionIdeas(rt, ctx);
-      return;
-    }
-    if (pick.startsWith("⏳")) {
-      await actionSkipMontage(rt, ctx, "");
-      return;
-    }
-    if (pick.startsWith("🎲")) {
-      await actionManualRoll(rt, ctx, "");
-      return;
-    }
     if (pick.startsWith("🔖")) {
       const sub = await ctx.ui.select("剧情书签", [
         "🔖 保存当前节点书签",
@@ -224,6 +204,7 @@ export async function openRpMenu(rt: RpRuntimeHandle, ctx: PiExtensionContext): 
         "🎭 切换其他主角色卡",
         "📥 导入新卡 / 世界书 / 预设",
         "✨ 一键 AI 深度建档",
+        "🗂 资产库管理（卡 / 预设 / 马甲）",
         "← 返回上一级",
       ]);
       if (!sub || sub.startsWith("←")) continue;
@@ -231,6 +212,20 @@ export async function openRpMenu(rt: RpRuntimeHandle, ctx: PiExtensionContext): 
       else if (sub.startsWith("🎭")) await actionLoadCard(rt, ctx, "");
       else if (sub.startsWith("📥")) await actionImportFile(rt, ctx, "");
       else if (sub.startsWith("✨")) await actionAnalyzeCard(rt, ctx);
+      else if (sub.startsWith("🗂")) await actionManageLibrary(rt, ctx);
+      return;
+    }
+    if (pick.startsWith("💾")) {
+      const sub = await ctx.ui.select("存档与导出", [
+        "💾 导出世界存档快照 (.rp-save.json)",
+        "📂 导入世界存档快照",
+        "📖 导出纯净 Markdown 小说",
+        "← 返回上一级",
+      ]);
+      if (!sub || sub.startsWith("←")) continue;
+      if (sub.startsWith("💾")) await actionExportWorldSave(rt, ctx, "");
+      else if (sub.startsWith("📂")) await actionImportWorldSave(rt, ctx, "");
+      else if (sub.startsWith("📖")) await actionExportNovel(rt, ctx, "");
       return;
     }
     if (pick.startsWith("🚪")) {
@@ -239,6 +234,26 @@ export async function openRpMenu(rt: RpRuntimeHandle, ctx: PiExtensionContext): 
     }
     return;
   }
+}
+
+/** Lightweight play-progression action sheet (`alt+d 🎲 掷骰/推演`). */
+export async function openPlayActionsMenu(rt: RpRuntimeHandle, ctx: PiExtensionContext): Promise<void> {
+  const state = rt.getState();
+  if (!state.active) {
+    ctx.ui.notify("当前会话未开启角色扮演模式，请先点「换卡/书签」加载角色卡。", "info");
+    return;
+  }
+  const pick = await ctx.ui.select("🎲 掷骰与剧情推演", [
+    "🎲 快捷掷骰检定（含优势/劣势/DC）",
+    "⏳ 推演切场 / 跳时间",
+    "🎞 幕后插叙 / 小剧场（零污染）",
+    "🔦 群像镜头切换（指定下一轮主导 NPC）",
+  ]);
+  if (!pick) return;
+  if (pick.startsWith("🎲")) await actionManualRoll(rt, ctx, "");
+  else if (pick.startsWith("⏳")) await actionSkipMontage(rt, ctx, "");
+  else if (pick.startsWith("🎞")) await actionInterlude(rt, ctx, "");
+  else if (pick.startsWith("🔦")) await actionSpotlight(rt, ctx, "");
 }
 
 export function registerRpCommands(pi: PiExtensionAPI, rt: RpRuntimeHandle): void {

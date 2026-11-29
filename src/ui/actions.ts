@@ -1559,7 +1559,8 @@ export async function actionManualRoll(rt: RpRuntimeHandle, ctx: PiExtensionCont
     ]);
     if (!dcPick) return;
     if (dcPick.startsWith("DC ")) {
-      dc = Number(dcPick.split(" ")[1]);
+      const m = /^DC\s+(\d+)/.exec(dcPick);
+      if (m) dc = Number(m[1]);
     } else if (dcPick.startsWith("✏️")) {
       const dcRaw = await ctx.ui.input("输入目标 DC", "12");
       if (dcRaw === undefined) return;
@@ -2503,7 +2504,7 @@ export async function actionRecap(rt: RpRuntimeHandle, ctx: PiExtensionContext):
       display: true,
       details: {
         kind: "recap",
-        title: `${card.identity.name} · 前情提要`,
+        title: "📜 前情提要",
         subtitle: `T${state.turn} · 即时摘要`,
       },
     },
@@ -3255,7 +3256,7 @@ export async function actionXRay(rt: RpRuntimeHandle, ctx: PiExtensionContext): 
         display: true,
         details: {
           kind: "xray",
-          title: `${card.identity.name} · 上下文透视`,
+          title: "🔍 工作上下文透视",
           subtitle: `T${xray.turn} · ~${totalTokens}t`,
         },
       },

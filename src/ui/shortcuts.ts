@@ -1,11 +1,11 @@
 /**
- * Conflict-free, mobile-first RP shortcuts registered via Pi's official `pi.registerShortcut` (12 core bindings).
+ * Conflict-free, mobile-first RP shortcuts registered via Pi's official `pi.registerShortcut` (14 core bindings).
  *
- * Renders as 4 clean rows of 3 tappable pills in `pi-android` 扩展中心:
- *   Row 1 (Per-turn micro-ops):   重摇回复 · 局部改写 · 续写剧情
- *   Row 2 (Input assistance):     快捷回复 · 代写回复 · 场外提问
- *   Row 3 (1-tap core panels):    任务板   · 人物档案 · 导演台
- *   Row 4 (Context & session):    工作上下文 · 世界面板 · 换卡/书签
+ * Clean, zero-duplication layout in `pi-android` 扩展中心:
+ *   Band 1 (Per-turn micro-ops):  🔄 重摇回复 · ✂️ 局部改写 · ▶ 续写剧情
+ *   Band 2 (Input assistance):    ⚡ 快捷回复 · ✍️ 代写回复 · 💡 行动建议 · 💭 场外提问
+ *   Band 3 (Play progression):    🎲 掷骰/推演（快捷掷骰 · 推演切场 · 幕后小剧场 · 群像镜头）
+ *   Band 4 (Core panels & hubs):  📜 任务板 · 👥 人物 · 🧠 记忆设定 · 🎬 导演台 · 📊 世界面板 · 🎭 换卡/书签
  */
 
 import type { PiExtensionAPI, PiExtensionContext } from "../types.js";
@@ -17,22 +17,24 @@ export interface RpShortcutSpec {
 }
 
 export const RP_SHORTCUT_LIST: RpShortcutSpec[] = [
-  // Row 1: Per-turn micro-ops
+  // Band 1: Per-turn micro-ops
   { key: "alt+w", label: "重摇回复", description: "重摇上一条回复" },
   { key: "alt+g", label: "局部改写", description: "定向改写上一条回复" },
   { key: "alt+k", label: "续写剧情", description: "继续续写剧情" },
-  // Row 2: Input assistance
+  // Band 2: Input assistance
   { key: "alt+e", label: "快捷回复", description: "快捷回复与动作宏" },
   { key: "alt+i", label: "代写回复", description: "帮我代写回复" },
+  { key: "alt+a", label: "行动建议", description: "生成 3 个符合当下情境的行动建议" },
   { key: "alt+q", label: "场外提问", description: "零污染场外提问" },
-  // Row 3: 1-tap high-frequency panels
-  { key: "alt+l", label: "任务板", description: "打开统一任务与动态板" },
-  { key: "alt+c", label: "人物", description: "打开人物档案、心态与背包" },
-  { key: "alt+o", label: "导演台", description: "打开导演指令与文风节奏设置" },
-  // Row 4: Working context & top-level hubs
-  { key: "alt+x", label: "工作上下文", description: "上下文透视、临时置顶与静音屏蔽 (X-Ray)" },
+  // Band 3: Play progression
+  { key: "alt+d", label: "掷骰/推演", description: "快捷掷骰、推演切场、幕后小剧场与镜头切换" },
+  // Band 4: 1-tap core panels & top-level hubs
+  { key: "alt+l", label: "任务板", description: "打开统一任务、剧情卡与线索板" },
+  { key: "alt+c", label: "人物", description: "切换马甲、查看人物档案、心态与背包" },
+  { key: "alt+x", label: "记忆设定", description: "工作上下文调控、400K 知识库、世界书与记忆书" },
+  { key: "alt+o", label: "导演台", description: "打开导演指令、节奏与文风设置" },
   { key: "alt+m", label: "世界面板", description: "打开 5 分区世界总控面板" },
-  { key: "alt+r", label: "换卡/书签", description: "启动器、书签分叉、换卡与会话工具" },
+  { key: "alt+r", label: "换卡/书签", description: "换卡、开场白、剧情书签、存档与退出会话" },
 ];
 
 export interface RpShortcutHandlers {
@@ -48,7 +50,9 @@ export interface RpShortcutHandlers {
   directorNote(ctx: PiExtensionContext): Promise<void>;
   openQuestBoard?(ctx: PiExtensionContext): Promise<void>;
   openCharacters?(ctx: PiExtensionContext): Promise<void>;
+  openMemory?(ctx: PiExtensionContext): Promise<void>;
   openDirector?(ctx: PiExtensionContext): Promise<void>;
+  openPlayActions?(ctx: PiExtensionContext): Promise<void>;
   // Optional legacy handler slots kept for backward compatibility with callers
   openXRay?(ctx: PiExtensionContext): Promise<void>;
   openKnowledge?(ctx: PiExtensionContext): Promise<void>;
@@ -91,7 +95,7 @@ export function registerRpShortcuts(pi: PiExtensionAPI, handlers: RpShortcutHand
     return runShortcut(fn, ctx);
   };
 
-  // Row 1: Per-turn micro-ops
+  // Band 1: Per-turn micro-ops
   pi.registerShortcut("alt+w", {
     description: "🔄 重摇回复",
     handler: requireActive(async (ctx) => {
@@ -114,7 +118,7 @@ export function registerRpShortcuts(pi: PiExtensionAPI, handlers: RpShortcutHand
     handler: requireActive((ctx) => handlers.continueStory(ctx)),
   });
 
-  // Row 2: Input assistance
+  // Band 2: Input assistance
   pi.registerShortcut("alt+e", {
     description: "⚡ 快捷回复",
     handler: requireActive((ctx) => handlers.quickReplies(ctx)),
@@ -125,12 +129,27 @@ export function registerRpShortcuts(pi: PiExtensionAPI, handlers: RpShortcutHand
     handler: requireActive((ctx) => handlers.impersonate(ctx)),
   });
 
+  pi.registerShortcut("alt+a", {
+    description: "💡 行动建议",
+    handler: requireActive((ctx) =>
+      handlers.actionIdeas ? handlers.actionIdeas(ctx) : handlers.quickReplies(ctx),
+    ),
+  });
+
   pi.registerShortcut("alt+q", {
     description: "💭 场外提问",
     handler: requireActive((ctx) => handlers.sidePrompt(ctx)),
   });
 
-  // Row 3: 1-tap high-frequency panels
+  // Band 3: Play progression
+  pi.registerShortcut("alt+d", {
+    description: "🎲 掷骰/推演",
+    handler: requireActive((ctx) =>
+      handlers.openPlayActions ? handlers.openPlayActions(ctx) : handlers.openDashboard(ctx),
+    ),
+  });
+
+  // Band 4: 1-tap core panels & top-level hubs
   pi.registerShortcut("alt+l", {
     description: "📜 任务板",
     handler: requireActive((ctx) =>
@@ -145,18 +164,21 @@ export function registerRpShortcuts(pi: PiExtensionAPI, handlers: RpShortcutHand
     ),
   });
 
+  pi.registerShortcut("alt+x", {
+    description: "🧠 记忆设定",
+    handler: requireActive((ctx) =>
+      handlers.openMemory
+        ? handlers.openMemory(ctx)
+        : handlers.openXRay
+          ? handlers.openXRay(ctx)
+          : handlers.openDashboard(ctx),
+    ),
+  });
+
   pi.registerShortcut("alt+o", {
     description: "🎬 导演台",
     handler: requireActive((ctx) =>
       handlers.openDirector ? handlers.openDirector(ctx) : handlers.directorNote(ctx),
-    ),
-  });
-
-  // Row 4: Working context & top-level hubs
-  pi.registerShortcut("alt+x", {
-    description: "🔍 工作上下文",
-    handler: requireActive((ctx) =>
-      handlers.openXRay ? handlers.openXRay(ctx) : handlers.openDashboard(ctx),
     ),
   });
 
