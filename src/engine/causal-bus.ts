@@ -13,6 +13,8 @@ import { resolveCanonicalStatKey, validateCfsmTransition } from "./cfsm.js";
 import { makeRouteId } from "./world-sim.js";
 import { parseTimeSpan } from "./temporal.js";
 import { findSupersededFactsForStatement } from "../memory/bitemporal.js";
+import { canonicalizeActorName } from "./entity-hygiene.js";
+import { makePairBondKey } from "./state-replay.js";
 
 export interface CausalBusContext {
   registry?: EntityRegistry;
@@ -75,16 +77,57 @@ export function evaluateCausalCascades(args: {
     }
   }
 
+  // 1b. `clock_tick` -> auto-arrive off-screen NPCs whose agenda reached etaTurns === 0 at current location
+  if (tx.kind === "clock_tick" && tx.beatDelta > 0 && state.location) {
+    const curLocLow = state.location.toLowerCase();
+    const arrivingActors: string[] = [];
+    for (const ag of Object.values(state.npcAgendas)) {
+      if (ag.etaTurns === 0) {
+        const agText = `${ag.goal} ${ag.currentActivity}`.toLowerCase();
+        if (agText.includes(curLocLow)) {
+          const alreadyPresent = state.presentNpcs.some((n) =>
+            registry ? registry.sameEntity(n, ag.actorId) : n.toLowerCase() === ag.actorId.toLowerCase(),
+          );
+          if (!alreadyPresent) arrivingActors.push(ag.actorId);
+          derived.push({ kind: "agenda_delete", actorId: ag.actorId });
+        }
+      }
+    }
+    if (arrivingActors.length > 0) {
+      derived.push({
+        kind: "location_set",
+        location: state.location,
+        presentNpcs: Array.from(new Set([...state.presentNpcs, ...arrivingActors])),
+      });
+    }
+  }
+
   // 2. `stat_patch` -> automatic adjacent CFSM stage progression when a stat matches a CFSM axis
-  if (tx.kind === "stat_patch" && typeof tx.value === "number") {
-    const actorDefs = state.cfsmDefs[tx.actorId];
-    const actorStates = state.cfsmStates[tx.actorId];
-    const bounds = state.statBounds[tx.actorId]?.[tx.key];
-    if (actorDefs && actorStates && bounds && typeof bounds.max === "number") {
+  if (tx.kind === "stat_patch") {
+    const findCIKey = <T>(obj: Record<string, T> | undefined, target: string): string | undefined => {
+      if (!obj) return undefined;
+      if (Object.prototype.hasOwnProperty.call(obj, target)) return target;
+      const low = target.trim().toLowerCase();
+      return Object.keys(obj).find(
+        (k) => k.trim().toLowerCase() === low || (registry ? registry.sameEntity(k, target) : false),
+      );
+    };
+    const statsActorKey = findCIKey(state.stats, tx.actorId);
+    const statsKey = statsActorKey ? findCIKey(state.stats[statsActorKey], tx.key) : undefined;
+    const currentVal = statsActorKey && statsKey ? state.stats[statsActorKey]?.[statsKey] : undefined;
+    const defActorKey = findCIKey(state.cfsmDefs, tx.actorId);
+    const stateActorKey = findCIKey(state.cfsmStates, tx.actorId);
+    const boundsActorKey = findCIKey(state.statBounds, tx.actorId);
+    const boundsKey = boundsActorKey ? findCIKey(state.statBounds[boundsActorKey], tx.key) : undefined;
+    const actorDefs = defActorKey ? state.cfsmDefs[defActorKey] : undefined;
+    const actorStates = stateActorKey ? state.cfsmStates[stateActorKey] : undefined;
+    const bounds = boundsActorKey && boundsKey ? state.statBounds[boundsActorKey]?.[boundsKey] : undefined;
+    if (typeof currentVal === "number" && Number.isFinite(currentVal) && actorDefs && actorStates && bounds && typeof bounds.max === "number") {
       const min = typeof bounds.min === "number" ? bounds.min : 0;
       const span = bounds.max - min;
       if (span > 0) {
-        const canonKey = resolveCanonicalStatKey(state, tx.actorId, tx.key).toLowerCase();
+        const targetActorId = defActorKey ?? tx.actorId;
+        const canonKey = resolveCanonicalStatKey(state as SessionRpState, targetActorId, tx.key).toLowerCase();
         for (const [axis, def] of Object.entries(actorDefs)) {
           if (def.states.length < 2) continue;
           const axisLow = axis.toLowerCase();
@@ -95,19 +138,19 @@ export function evaluateCausalCascades(args: {
           if (!keyMatchesAxis) continue;
           const curRec = actorStates[axis];
           if (!curRec) continue;
-          const ratio = Math.max(0, Math.min(0.9999, (tx.value - min) / span));
+          const ratio = Math.max(0, Math.min(0.9999, (currentVal - min) / span));
           const targetIdx = Math.floor(ratio * def.states.length);
           const targetState = def.states[targetIdx];
           if (targetState && targetState !== curRec.state) {
-            const check = validateCfsmTransition(state as SessionRpState, tx.actorId, axis, targetState);
+            const check = validateCfsmTransition(state as SessionRpState, targetActorId, axis, targetState);
             if (check.ok) {
               derived.push({
                 kind: "cfsm_transition",
-                actorId: tx.actorId,
+                actorId: targetActorId,
                 axis,
                 from: curRec.state,
                 to: targetState,
-                reason: `causal_stat:${tx.key}=${tx.value}`,
+                reason: `causal_stat:${tx.key}=${currentVal}`,
                 turn: state.turn,
               });
             }
@@ -117,11 +160,12 @@ export function evaluateCausalCascades(args: {
     }
   }
 
-  // 3. `faction_upsert` with extreme Heat (>= 5) -> auto-arm a faction entanglement storylet
+  // 3. `faction_upsert` with extreme Heat (>= 5) -> auto-arm a faction entanglement storylet (with cooldown)
   if (tx.kind === "faction_upsert" && tx.faction.heat >= 5) {
     const storyletId = `st_fac_heat_${tx.faction.name.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, "_")}`;
     const existing = state.storylets.get(storyletId);
-    if (!existing || existing.status === "completed") {
+    const cooldownElapsed = !existing || (existing.status === "completed" && state.turn - existing.createdTurn >= 6);
+    if (cooldownElapsed) {
       derived.push({
         kind: "storylet_upsert",
         storylet: {
@@ -151,54 +195,137 @@ export function evaluateCausalCascades(args: {
     }
   }
 
-  // 5. Broken commitment ripple (commitment_broken_ripple): spawns consequence echo + betrayed belief + tension bump
-  if (tx.kind === "commitment_upsert" && tx.commitment.status === "broken") {
+  // 5. Commitment ripples (broken -> penalty + echo + betrayed belief + tension; fulfilled -> bond/faction boost + trusting belief - tension)
+  if (tx.kind === "commitment_upsert" && (tx as { reason?: string }).reason !== "undo") {
     const c = tx.commitment;
-    const echoId = `echo_broken_${c.id}`;
-    // Idempotent guard: only fire ripple once per broken commitment ID
-    if (!state.consequences.has(echoId)) {
-      derived.push({
-        kind: "consequence_upsert",
-        echo: {
-          id: echoId,
-          choice: `${c.actor} 违背了对 ${c.target} 的约定：${c.promise}`,
-          consequence: `${c.target} 对 ${c.actor} 产生猜忌或报复心理，后续交涉阻力上升`,
-          entities: [c.actor, c.target].filter(Boolean),
-          weight: "high",
-          plantedTurn: state.turn,
-          status: "pending",
-        },
-      });
-      derived.push({
-        kind: "belief_update",
-        actorId: c.target,
-        target: c.actor,
-        activatingEvent: `违背承诺：${c.promise}`,
-        belief: `对方不可轻信，曾当面失约。`,
-        emotionalTone: "betrayed",
-        turn: state.turn,
-      });
-      derived.push({
-        kind: "tension_set",
-        value: Math.min(10, (state.sceneTension ?? 3) + 2),
-        reason: `broken_commitment:${c.id}`,
-      });
+    const known = new Set<string>([
+      ...state.activeCharacters,
+      ...Object.keys(state.voiceAnchors),
+      ...Object.keys(state.cfsmDefs),
+      ...Object.keys(state.cfsmStates),
+    ]);
+    const hctx = { knownCharacterNames: known, personaName: state.currentPersona?.name };
+    const actorCanon = canonicalizeActorName(c.actor, hctx) ?? c.actor.trim();
+    const targetCanon = canonicalizeActorName(c.target, hctx) ?? c.target.trim();
+    const bondKey = makePairBondKey(actorCanon, targetCanon);
+    const existingBond = state.pairBonds[bondKey];
+    const targetLow = c.target.trim().toLowerCase();
+    const actorLow = c.actor.trim().toLowerCase();
+    const matchedFacKey = Object.keys(state.factions).find(
+      (fk) => fk.toLowerCase() === targetLow || fk.toLowerCase() === actorLow,
+    );
+
+    if (c.status === "broken") {
+      const echoId = `echo_broken_${c.id}`;
+      // Idempotent guard: only fire ripple once per broken commitment ID
+      if (!state.consequences.has(echoId)) {
+        if (existingBond) {
+          const nextTension = Math.max(-100, Math.min(100, existingBond.tension - 15));
+          derived.push({
+            kind: "pair_bond_upsert",
+            bond: { ...existingBond, tension: nextTension, updatedTurn: state.turn },
+          });
+        } else if (matchedFacKey) {
+          const fac = state.factions[matchedFacKey]!;
+          const nextStanding = Math.max(-100, Math.min(100, fac.standing - 10));
+          const nextStance =
+            nextStanding <= -50 ? "敌对" : nextStanding <= -15 ? "戒备" : nextStanding >= 50 ? "盟友" : nextStanding >= 15 ? "友善" : "中立";
+          derived.push({
+            kind: "faction_upsert",
+            faction: { ...fac, standing: nextStanding, stance: nextStance, updatedTurn: state.turn },
+          });
+        }
+        derived.push({
+          kind: "consequence_upsert",
+          echo: {
+            id: echoId,
+            choice: `${c.actor} 违背了对 ${c.target} 的约定：${c.promise}`,
+            consequence: `${c.target} 对 ${c.actor} 产生猜忌或报复心理，后续交涉阻力上升`,
+            entities: [c.actor, c.target].filter(Boolean),
+            weight: "high",
+            plantedTurn: state.turn,
+            status: "pending",
+          },
+        });
+        derived.push({
+          kind: "belief_update",
+          actorId: c.target,
+          target: c.actor,
+          activatingEvent: `违背承诺：${c.promise}`,
+          belief: `对方不可轻信，曾当面失约。`,
+          emotionalTone: "betrayed",
+          turn: state.turn,
+        });
+        derived.push({
+          kind: "tension_set",
+          value: Math.min(10, (state.sceneTension ?? 3) + 2),
+          reason: `broken_commitment:${c.id}`,
+        });
+      }
+    } else if (c.status === "fulfilled") {
+      const fulfilledBeliefId = `belief_fulfilled_${c.id}`;
+      if (!state.beliefs.some((b) => b.id === fulfilledBeliefId)) {
+        if (existingBond) {
+          const nextTension = Math.max(-100, Math.min(100, existingBond.tension + 10));
+          derived.push({
+            kind: "pair_bond_upsert",
+            bond: { ...existingBond, tension: nextTension, updatedTurn: state.turn },
+          });
+        } else if (matchedFacKey) {
+          const fac = state.factions[matchedFacKey]!;
+          const nextStanding = Math.max(-100, Math.min(100, fac.standing + 8));
+          const nextStance =
+            nextStanding <= -50 ? "敌对" : nextStanding <= -15 ? "戒备" : nextStanding >= 50 ? "盟友" : nextStanding >= 15 ? "友善" : "中立";
+          derived.push({
+            kind: "faction_upsert",
+            faction: { ...fac, standing: nextStanding, stance: nextStance, updatedTurn: state.turn },
+          });
+        }
+        derived.push({
+          kind: "belief_update",
+          id: fulfilledBeliefId,
+          actorId: c.target,
+          target: c.actor,
+          activatingEvent: `履行承诺：${c.promise}`,
+          belief: `对方言出必行，值得信赖。`,
+          emotionalTone: "trusting",
+          turn: state.turn,
+        });
+        derived.push({
+          kind: "tension_set",
+          value: Math.max(0, (state.sceneTension ?? 3) - 1),
+          reason: `fulfilled_commitment:${c.id}`,
+        });
+      }
     }
   }
 
   // 6. Unify physicalState.condition -> mechanical state.conditions so injuries/restraints affect rolls & encounters
-  if (tx.kind === "physical_patch" && tx.snapshot.condition?.trim()) {
+  if (tx.kind === "physical_patch" && tx.snapshot.actorId.trim() && tx.snapshot.condition !== undefined) {
+    const actorClean = tx.snapshot.actorId.trim();
+    const actorLow = actorClean.toLowerCase();
     const condLabel = tx.snapshot.condition.trim();
-    if (/^(?:正常|健康|良好|无恙|无异常|无|normal|healthy|fine|ok|none|unharmed)$/i.test(condLabel)) {
-      return derived;
+    const isHealthy =
+      !condLabel ||
+      /^(?:正常|健康|良好|无恙|无异常|无|normal|healthy|fine|ok|none|unharmed)$/i.test(condLabel);
+    const targetCondId = isHealthy ? "" : `${actorLow}::${condLabel.toLowerCase()}`;
+
+    for (const existing of Object.values(state.conditions)) {
+      if (
+        existing.actorId.toLowerCase() === actorLow &&
+        existing.effect === "源自物理状态" &&
+        existing.id !== targetCondId
+      ) {
+        derived.push({ kind: "condition_remove", id: existing.id, reason: "causal_physical_clear" });
+      }
     }
-    const condId = `phys_${tx.snapshot.actorId.toLowerCase()}_${condLabel.slice(0, 12)}`;
-    if (!state.conditions[condId]) {
+
+    if (!isHealthy && !state.conditions[targetCondId]) {
       derived.push({
         kind: "condition_upsert",
         condition: {
-          id: condId,
-          actorId: tx.snapshot.actorId,
+          id: targetCondId,
+          actorId: actorClean,
           label: condLabel,
           effect: "源自物理状态",
           remainingTurns: null,

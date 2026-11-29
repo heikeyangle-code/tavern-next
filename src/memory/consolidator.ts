@@ -47,7 +47,7 @@ export function buildConsolidationPrompt(state: SessionRpState): {
   eligibleFactCount: number;
   eligibleHookCount: number;
 } {
-  const activeFacts = getActiveFacts(state).slice(-40);
+  const activeFacts = getActiveFacts(state).slice(0, 40).reverse();
   const openHooks = Array.from(state.foresights.values())
     .filter((h) => h.status === "open")
     .slice(-20);

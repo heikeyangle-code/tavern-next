@@ -35,7 +35,7 @@ import { unpackFile } from "../parser/unpack.js";
 import { compileCharacterCard } from "../parser/card-compiler.js";
 import { analyzeCardWithModel, analyzeGiantCardMultiPass, applyAnalyzedProfileToCard, extractHeuristicVoiceAnchor } from "../parser/analyzer.js";
 import { applyConsolidationPlan, runMemoryConsolidator } from "../memory/consolidator.js";
-import { compileLoreBook } from "../parser/lore-compiler.js";
+import { compileLoreBook, extractEntryEntities } from "../parser/lore-compiler.js";
 import { compileSillyTavernPreset } from "../parser/preset.js";
 import { evaluateMacros } from "../parser/macros.js";
 import { rollDiceCheck } from "../engine/dice.js";
@@ -98,6 +98,7 @@ export interface RpRuntimeHandle {
   getExtraCastCards(): CompiledCard[];
   getPreset(): CompiledPreset | null;
   getLastXRay(): ContextXRaySnapshot | null;
+  getAllActiveLoreEntries?(): CompiledLoreEntry[];
   commitTx(tx: RpTxEntry): void;
   reloadRuntime(ctx: PiExtensionContext): void;
   refreshHud(ctx: PiExtensionContext): void;
@@ -526,6 +527,119 @@ export function hydrateWorldProfileAndVariables(
   }
 }
 
+/**
+ * Unified Persona v2 gameplay hydration for bind, mid-session switch, and active persona edits:
+ * - Syncs `defaultAttire`/`appearance` -> `physicalState["player"]`
+ * - Hydrates `startingItems` -> `inventory["player"]` (bind/switch, or newly added items on edit)
+ * - Syncs `secrets` -> private `facts` (`witnessIds: ["player"]`), invalidating old/deleted persona secrets.
+ */
+export function syncPersonaGameplayState(
+  rt: Pick<RpRuntimeHandle, "getState" | "commitTx">,
+  nextPersona: PersonaProfile,
+  options: { prevPersona?: PersonaProfile | null; mode: "bind" | "switch" | "edit" },
+): void {
+  const { prevPersona, mode } = options;
+  const st0 = rt.getState();
+  if (!st0.active && mode !== "bind") return;
+
+  // 1. Default attire / appearance -> player physicalState
+  const attireParts = [nextPersona.defaultAttire?.trim(), nextPersona.appearance?.trim()].filter(Boolean);
+  const attireChanged =
+    mode === "switch" ||
+    (mode === "edit" &&
+      (nextPersona.defaultAttire !== prevPersona?.defaultAttire ||
+        nextPersona.appearance !== prevPersona?.appearance));
+  if (attireParts.length > 0 && (!rt.getState().physicalState["player"] || attireChanged)) {
+    rt.commitTx({
+      kind: "physical_patch",
+      snapshot: {
+        actorId: "player",
+        attire: attireParts.join(" · "),
+        updatedTurn: rt.getState().turn,
+      },
+      reason: "persona_init",
+    });
+  }
+
+  // 2. Starting items -> player inventory
+  const prevItemNames = new Set(
+    (prevPersona?.startingItems ?? []).map((x) => x.item?.trim().toLowerCase()).filter(Boolean),
+  );
+  for (const itemSpec of nextPersona.startingItems ?? []) {
+    const itemName = itemSpec.item?.trim();
+    const qty = Math.max(0, Math.trunc(itemSpec.qty || 0));
+    if (!itemName || qty <= 0) continue;
+    if (mode === "edit" && prevItemNames.has(itemName.toLowerCase())) continue;
+    if (!rt.getState().inventory["player"]?.[itemName]) {
+      rt.commitTx({
+        kind: "inventory_patch",
+        actorId: "player",
+        item: itemName,
+        delta: qty,
+        note: itemSpec.note?.trim() || "persona_init",
+      });
+    }
+  }
+
+  // 3. Secrets -> private player-only facts (epistemic blind spots) + cleanup of old/deleted secrets
+  const curTurn = rt.getState().turn;
+  if (prevPersona && prevPersona.id !== nextPersona.id) {
+    const oldPrefix = `persona_secret_${prevPersona.id}_`;
+    for (const fact of rt.getState().facts.values()) {
+      if (fact.id.startsWith(oldPrefix) && fact.validUntilTurn === null) {
+        rt.commitTx({
+          kind: "fact_invalidate",
+          factId: fact.id,
+          validUntilTurn: curTurn,
+          reason: "persona_switch",
+        });
+      }
+    }
+  }
+
+  const nextSecrets = (nextPersona.secrets ?? []).map((x) => x?.trim()).filter((x): x is string => Boolean(x));
+  const nextPrefix = `persona_secret_${nextPersona.id}_`;
+  const desiredIds = new Set(nextSecrets.map((_, idx) => `${nextPrefix}${idx}`));
+
+  for (const fact of rt.getState().facts.values()) {
+    if (fact.id.startsWith(nextPrefix) && !desiredIds.has(fact.id) && fact.validUntilTurn === null) {
+      rt.commitTx({
+        kind: "fact_invalidate",
+        factId: fact.id,
+        validUntilTurn: curTurn,
+        reason: "persona_edit",
+      });
+    }
+  }
+
+  nextSecrets.forEach((cleanSecret, idx) => {
+    const factId = `${nextPrefix}${idx}`;
+    const existing = rt.getState().facts.get(factId);
+    const entities = ["player", nextPersona.name].filter(Boolean);
+    if (!existing || existing.validUntilTurn !== null) {
+      rt.commitTx({
+        kind: "fact_add",
+        fact: {
+          id: factId,
+          statement: cleanSecret,
+          entities,
+          validFromTurn: 0,
+          validUntilTurn: null,
+          ingestedAtTurn: curTurn,
+          witnessIds: ["player"],
+        },
+      });
+    } else if (existing.statement !== cleanSecret) {
+      rt.commitTx({
+        kind: "fact_update",
+        factId,
+        statement: cleanSecret,
+        entities,
+      });
+    }
+  });
+}
+
 /** Bind a compiled card strictly to THIS session (never touches any project auto-bind config!). */
 export async function bindCardToCurrentSession(
   rt: RpRuntimeHandle,
@@ -561,49 +675,7 @@ export async function bindCardToCurrentSession(
   // Hydrate Persona v2 fields (defaultAttire/appearance -> physicalState, startingItems -> inventory, secrets -> private facts)
   const activePersona = persona ?? rt.getState().currentPersona;
   if (activePersona) {
-    const attireParts = [activePersona.defaultAttire?.trim(), activePersona.appearance?.trim()].filter(Boolean);
-    if (attireParts.length > 0 && !rt.getState().physicalState["player"]) {
-      rt.commitTx({
-        kind: "physical_patch",
-        snapshot: {
-          actorId: "player",
-          attire: attireParts.join(" · "),
-          updatedTurn: rt.getState().turn,
-        },
-        reason: "persona_init",
-      });
-    }
-    for (const itemSpec of activePersona.startingItems ?? []) {
-      const qty = Math.max(0, Math.trunc(itemSpec.qty || 0));
-      if (itemSpec.item?.trim() && qty > 0 && !rt.getState().inventory["player"]?.[itemSpec.item.trim()]) {
-        rt.commitTx({
-          kind: "inventory_patch",
-          actorId: "player",
-          item: itemSpec.item.trim(),
-          delta: qty,
-          note: itemSpec.note?.trim() || "persona_init",
-        });
-      }
-    }
-    (activePersona.secrets ?? []).forEach((secret, idx) => {
-      const cleanSecret = secret?.trim();
-      if (!cleanSecret) return;
-      const factId = `persona_secret_${activePersona.id}_${idx}`;
-      if (!rt.getState().facts.has(factId)) {
-        rt.commitTx({
-          kind: "fact_add",
-          fact: {
-            id: factId,
-            statement: cleanSecret,
-            entities: ["player", activePersona.name].filter(Boolean),
-            validFromTurn: 0,
-            validUntilTurn: null,
-            ingestedAtTurn: rt.getState().turn,
-            witnessIds: ["player"],
-          },
-        });
-      }
-    });
+    syncPersonaGameplayState(rt, activePersona, { mode: "bind" });
   }
 
   rt.reloadRuntime(ctx);
@@ -1226,17 +1298,21 @@ export async function actionPersona(rt: RpRuntimeHandle, ctx: PiExtensionContext
       name: arg,
       description: "",
     };
+    const prevPersona = state.currentPersona;
     savePersona(ctx.cwd, next, "library");
     saveUiPrefs({ lastPersonaId: next.id });
     rt.commitTx({ kind: "persona_set", persona: next });
+    syncPersonaGameplayState(rt, next, { prevPersona, mode: "switch" });
     rt.refreshHud(ctx);
     ctx.ui.notify(`已切换玩家人设：${next.name}`, "info");
     return;
   }
 
+  const prevPersona = state.currentPersona;
   const next = await pickOrCreatePersona(ctx, state.currentPersona);
   if (!next) return;
   rt.commitTx({ kind: "persona_set", persona: next });
+  syncPersonaGameplayState(rt, next, { prevPersona, mode: "switch" });
   rt.refreshHud(ctx);
   ctx.ui.notify(`已切换玩家马甲：${next.name}`, "info");
 }
@@ -1537,9 +1613,11 @@ export async function actionToggleHide(
 /** Humanized `/rp roll` & `Alt+G`: supports direct syntax OR 1-click dice presets + optional DC. */
 export async function actionManualRoll(rt: RpRuntimeHandle, ctx: PiExtensionContext, argsText: string): Promise<void> {
   const trimmed = argsText.trim();
+  const preState = rt.getState();
   let expr = "";
   let dc: number | undefined;
   let reason = "";
+  let chosenSkill: { name: string; modifier: number } | null = null;
 
   if (trimmed) {
     const dcMatch = /\bdc\s*(\d+)/i.exec(trimmed);
@@ -1581,13 +1659,72 @@ export async function actionManualRoll(rt: RpRuntimeHandle, ctx: PiExtensionCont
       if (Number.isFinite(d) && d > 0) dc = d;
     }
 
-    const reasonRaw = await ctx.ui.input("检定事由（可留空）", "");
+    const modSkills = preState.active
+      ? (preState.currentPersona?.skills ?? []).filter(
+          (sk) => typeof sk.modifier === "number" && Number.isFinite(sk.modifier) && sk.modifier !== 0 && sk.name.trim(),
+        )
+      : [];
+    if (modSkills.length > 0) {
+      const skillOpts = [
+        "○ 不指定技能（可按事由自动匹配）",
+        ...modSkills.map(
+          (sk) => `🎯 ${sk.name}${sk.level ? ` [${sk.level}]` : ""} (${sk.modifier! >= 0 ? "+" : ""}${Math.trunc(sk.modifier!)})`,
+        ),
+      ];
+      const skPick = await ctx.ui.select("🎯 套用马甲技能加值（可选）", skillOpts);
+      if (!skPick) return;
+      const skIdx = skillOpts.indexOf(skPick) - 1;
+      if (skIdx >= 0 && modSkills[skIdx]) {
+        chosenSkill = { name: modSkills[skIdx]!.name.trim(), modifier: Math.trunc(modSkills[skIdx]!.modifier!) };
+      }
+    }
+
+    const reasonRaw = await ctx.ui.input("检定事由（可留空）", chosenSkill ? chosenSkill.name : "");
     if (reasonRaw === undefined) return;
     reason = reasonRaw.trim();
   }
 
+  // Compute Persona v2 skill bonus & active impairing condition penalty (-2) for parity with rp_roll_check
+  let totalAutoBonus = 0;
+  const bonusNotes: string[] = [];
+  const stateForBonuses = rt.getState();
+  if (stateForBonuses.active) {
+    if (chosenSkill) {
+      totalAutoBonus += chosenSkill.modifier;
+      bonusNotes.push(`技能 ${chosenSkill.name} ${chosenSkill.modifier >= 0 ? "+" : ""}${chosenSkill.modifier}`);
+    } else if (stateForBonuses.currentPersona?.skills?.length) {
+      const searchHay = `${reason} ${trimmed}`.toLowerCase();
+      if (searchHay.trim()) {
+        const matchedSkill = stateForBonuses.currentPersona.skills.find(
+          (sk) =>
+            typeof sk.modifier === "number" &&
+            Number.isFinite(sk.modifier) &&
+            sk.modifier !== 0 &&
+            sk.name.trim().length > 0 &&
+            searchHay.includes(sk.name.trim().toLowerCase()),
+        );
+        if (matchedSkill && matchedSkill.modifier) {
+          const mod = Math.trunc(matchedSkill.modifier);
+          totalAutoBonus += mod;
+          bonusNotes.push(`技能 ${matchedSkill.name} ${mod >= 0 ? "+" : ""}${mod}`);
+        }
+      }
+    }
+    const IMPAIR_RE = /重伤|濒危|虚弱|中毒|束缚|眩晕|疲惫|瘫痪|wounded|injured|weakened|poisoned|restrained|stunned|exhausted/i;
+    const personaLow = (stateForBonuses.currentPersona?.name ?? "").toLowerCase();
+    const impairing = Object.values(stateForBonuses.conditions).find(
+      (c) =>
+        (c.actorId.toLowerCase() === "player" || (Boolean(personaLow) && c.actorId.toLowerCase() === personaLow)) &&
+        IMPAIR_RE.test(c.label),
+    );
+    if (impairing) {
+      totalAutoBonus -= 2;
+      bonusNotes.push(`状态 ${impairing.label} -2`);
+    }
+  }
+
   try {
-    const res = rollDiceCheck({ expression: expr, dc });
+    const res = rollDiceCheck({ expression: expr, extraModifier: totalAutoBonus, dc });
     const outcomeText =
       res.critical === "nat_max"
         ? "大成功 ★"
@@ -1600,8 +1737,9 @@ export async function actionManualRoll(rt: RpRuntimeHandle, ctx: PiExtensionCont
               : null;
     const keptText =
       res.keptRolls.length !== res.rolls.length ? `  保留 [${res.keptRolls.join(", ")}]` : "";
+    const bonusText = bonusNotes.length > 0 ? `  [${bonusNotes.join("；")}]` : "";
     const lines = [
-      `公式：${res.expression}${reason ? `  ·  事由：${reason}` : ""}`,
+      `公式：${res.expression}${bonusText}${reason ? `  ·  事由：${reason}` : ""}`,
       `骰面：[${res.rolls.join(", ")}]${keptText}${res.modifier ? `  修正 ${res.modifier >= 0 ? "+" : ""}${res.modifier}` : ""}`,
       `总计：${res.total}${dc !== undefined ? `  /  DC ${dc}` : ""}${outcomeText ? `  →  ${outcomeText}` : ""}`,
     ];
@@ -1726,6 +1864,7 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
       const npcs = npcsRaw.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
       rt.commitTx({ kind: "location_set", location: loc, presentNpcs: npcs });
       rt.refreshHud(ctx);
+      const busy = ctx.isIdle?.() === false;
       rt.pi.sendMessage(
         {
           customType: "rp:era",
@@ -1733,7 +1872,7 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
           display: true,
           details: { fromEra: state.era, toEra: state.era, kind: "scene_shift" },
         },
-        { triggerTurn: true },
+        busy ? { triggerTurn: true, deliverAs: "followUp" } : { triggerTurn: true },
       );
       return;
     }
@@ -1872,7 +2011,7 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
       (calendarAnchor ? `${calendarAnchor.exactHint} ` : "") +
       `Return ONLY strict JSON:\n` +
       (isDeepSkip
-        ? `{"worldTimeLabel":"new in-world time string","location":"new or same location","presentNpcs":["names"],"clockDeltas":[{"clockId":"existing_id","delta":1,"reason":"why"}],"factionDeltas":[{"factionId":"existing_id","repDelta":0,"heatDelta":10,"reason":"why"}],"offscreenEvents":[{"statement":"concise event","public":true,"entities":["name"]}],"openingBeat":"1-2 sentence concrete opening sensory hook for the new scene"}\n` +
+        ? `{"worldTimeLabel":"new in-world time string","location":"new or same location","presentNpcs":["names"],"clockDeltas":[{"clockId":"existing_id","delta":1,"reason":"why"}],"factionDeltas":[{"factionId":"existing_id","repDelta":0,"heatDelta":1,"reason":"why"}],"offscreenEvents":[{"statement":"concise event","public":true,"entities":["name"]}],"openingBeat":"1-2 sentence concrete opening sensory hook for the new scene"}\n` +
           `Rules: Ground clockDeltas/factionDeltas strictly to existing IDs (0-3 entries). OffscreenEvents: 2-4 realistic causal developments across factions/agendas (mark secret moves public:false). Match the story's language.`
         : `{"worldTimeLabel":"new in-world time string","location":"new or same location","presentNpcs":["names"],"clockDeltas":[{"clockId":"existing_id","delta":1,"reason":"why"}],"offscreenEvents":[{"statement":"concise event","public":true,"entities":["name"]}],"openingBeat":"1-2 sentence concrete opening sensory hook for the new scene"}\n` +
           `Rules: Keep clockDeltas grounded to existing clockIds (0-2 entries, delta 1-2). OffscreenEvents: 1-2 realistic developments (mark secret faction moves public:false). Match the story's language.`);
@@ -1939,7 +2078,11 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
         ? `⏳ 时钟推进：${sim.clockDeltas.map((c) => `${state.clocks[c.clockId]?.label ?? c.clockId} +${c.delta}${c.reason ? `（${c.reason}）` : ""}`).join("；")}`
         : null,
       sim.factionDeltas?.length
-        ? `🏛 势力变动：${sim.factionDeltas.map((f) => `${state.factions[f.factionId]?.name ?? f.factionId} ${[f.repDelta ? `声望${f.repDelta > 0 ? "+" : ""}${f.repDelta}` : "", f.heatDelta ? `警戒${f.heatDelta > 0 ? "+" : ""}${f.heatDelta}` : ""].filter(Boolean).join("/")}${f.reason ? `（${f.reason}）` : ""}`).join("；")}`
+        ? `🏛 势力变动：${sim.factionDeltas.map((f) => {
+            const fidLow = String(f.factionId ?? "").trim().toLowerCase();
+            const matched = state.factions[f.factionId] ?? Object.values(state.factions).find((x) => x.name.toLowerCase() === fidLow);
+            return `${matched?.name ?? f.factionId} ${[f.repDelta ? `声望${f.repDelta > 0 ? "+" : ""}${f.repDelta}` : "", f.heatDelta ? `警戒${f.heatDelta > 0 ? "+" : ""}${f.heatDelta}` : ""].filter(Boolean).join("/")}${f.reason ? `（${f.reason}）` : ""}`;
+          }).join("；")}`
         : null,
       ...(sim.offscreenEvents ?? []).map((e) => `${e.public === false ? "🔒 幕后暗流" : "📰 世界变动"}：${e.statement}`),
       sim.openingBeat ? `🎬 切入镜头：${sim.openingBeat}` : null,
@@ -2002,7 +2145,10 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
 
   if (sim?.factionDeltas) {
     for (const fd of sim.factionDeltas.slice(0, 4)) {
-      const existing = state.factions[fd.factionId];
+      const fidLow = String(fd.factionId ?? "").trim().toLowerCase();
+      const existing =
+        state.factions[fd.factionId] ??
+        Object.values(state.factions).find((x) => x.name.toLowerCase() === fidLow);
       if (!existing) continue;
       const repDelta = typeof fd.repDelta === "number" && Number.isFinite(fd.repDelta) ? Math.max(-30, Math.min(30, Math.round(fd.repDelta))) : 0;
       const heatDelta = typeof fd.heatDelta === "number" && Number.isFinite(fd.heatDelta) ? Math.max(-2, Math.min(3, Math.round(fd.heatDelta))) : 0;
@@ -2053,6 +2199,7 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
     .filter(Boolean)
     .join("\n");
 
+  const busy = ctx.isIdle?.() === false;
   rt.pi.sendMessage(
     {
       customType: "rp:era",
@@ -2060,7 +2207,7 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
       display: true,
       details: { fromEra: state.era, toEra: nextEra, kind: "downtime" },
     },
-    { triggerTurn: true },
+    busy ? { triggerTurn: true, deliverAs: "followUp" } : { triggerTurn: true },
   );
 }
 
@@ -2272,6 +2419,8 @@ export async function actionAnalyzeCard(rt: RpRuntimeHandle, ctx: PiExtensionCon
       const startSlug = state.cardSlug;
       const startWorldDir = state.worldDir;
       const sidecarKey = state.sidecarModel;
+      const startSessionId = ctx.sessionManager.getSessionId?.();
+      const startLeafId = ctx.sessionManager.getLeafId();
       ctx.ui.notify("⚡ 已在后台启动多卷并发深度建档，你可以直接继续游玩，完成后会自动通知。", "info");
       void analyzeGiantCardMultiPass(ctx, card, sidecarKey)
         .then((bgRes) => {
@@ -2289,7 +2438,11 @@ export async function actionAnalyzeCard(rt: RpRuntimeHandle, ctx: PiExtensionCon
             }
           }
           const cur = rt.getState();
-          if (cur.active && cur.cardSlug === startSlug) {
+          const curSessionId = ctx.sessionManager.getSessionId?.();
+          const sameSession = !startSessionId || !curSessionId || curSessionId === startSessionId;
+          const curBranch = ctx.sessionManager.getBranch?.() ?? [];
+          const onSameLineage = !startLeafId || curBranch.some((e) => e.id === startLeafId);
+          if (sameSession && onSameLineage && cur.active && cur.cardSlug === startSlug) {
             hydrateWorldProfileAndVariables(rt, card, "llm_analyze");
             rt.reloadRuntime(ctx);
             rt.refreshHud(ctx);
@@ -3005,10 +3158,14 @@ export async function actionSidePrompt(rt: RpRuntimeHandle, ctx: PiExtensionCont
     "🔒 记为一条世界事实 / 秘密",
   ]);
   if (!promo || promo.startsWith("✕")) return;
+  if (!task.isStillValid()) {
+    ctx.ui.notify("会话或分支已变更，已放弃写入场外灵感。", "warning");
+    return;
+  }
   const defaultSnippet = answer.replace(/\s+/g, " ").trim().slice(0, 160);
   if (promo.startsWith("🎬")) {
     const noteText = (await ctx.ui.input("确认导演指令内容（将生效 3 轮）", defaultSnippet))?.trim();
-    if (noteText) {
+    if (noteText && task.isStillValid()) {
       rt.commitTx({
         kind: "note_set",
         note: {
@@ -3017,11 +3174,12 @@ export async function actionSidePrompt(rt: RpRuntimeHandle, ctx: PiExtensionCont
           remainingTurns: 3,
         },
       });
+      rt.refreshHud(ctx);
       ctx.ui.notify("🎬 已转为导演指令（生效 3 轮）。", "info");
     }
   } else if (promo.startsWith("📌")) {
     const pinText = (await ctx.ui.input("确认置顶进工作上下文的内容（生效 3 轮）", defaultSnippet))?.trim();
-    if (pinText) {
+    if (pinText && task.isStillValid()) {
       rt.commitTx({
         kind: "working_context_pin",
         pin: {
@@ -3032,11 +3190,34 @@ export async function actionSidePrompt(rt: RpRuntimeHandle, ctx: PiExtensionCont
           remainingTurns: 3,
         },
       });
+      rt.refreshHud(ctx);
       ctx.ui.notify("📌 已置顶进工作上下文（生效 3 轮）。", "info");
     }
   } else if (promo.startsWith("🔒")) {
     const factText = (await ctx.ui.input("确认要记录的事实或秘密", defaultSnippet))?.trim();
     if (factText) {
+      const visPick = await ctx.ui.select("谁知道这条事实 / 秘密？", [
+        "🌍 公开事实（所有角色均可知情）",
+        "🔒 仅玩家知情（其他 NPC 处于认知盲区）",
+        "✏️ 指定知情角色名单（逗号分隔）",
+      ]);
+      if (!visPick) return;
+      let witnessIds: string[] | "public" = "public";
+      if (visPick.startsWith("🔒")) {
+        witnessIds = ["player"];
+      } else if (visPick.startsWith("✏️")) {
+        const wRaw = await ctx.ui.input(
+          "输入知情角色名单（逗号分隔，填 player 表示玩家知情）",
+          rt.getState().presentNpcs.join(", ") || "player",
+        );
+        if (wRaw === undefined) return;
+        const parsedW = wRaw.split(/[,，、]+/).map((x) => x.trim()).filter(Boolean);
+        witnessIds = parsedW.length > 0 ? parsedW : ["player"];
+      }
+      if (!task.isStillValid()) {
+        ctx.ui.notify("会话或分支已变更，已放弃写入事实。", "warning");
+        return;
+      }
       rt.commitTx({
         kind: "fact_add",
         fact: {
@@ -3046,10 +3227,16 @@ export async function actionSidePrompt(rt: RpRuntimeHandle, ctx: PiExtensionCont
           validFromTurn: rt.getState().turn,
           validUntilTurn: null,
           ingestedAtTurn: rt.getState().turn,
-          witnessIds: "public",
+          witnessIds,
         },
       });
-      ctx.ui.notify("🔒 已写入长期事实账本。", "info");
+      rt.refreshHud(ctx);
+      ctx.ui.notify(
+        witnessIds === "public"
+          ? "🌍 已写入长期公开事实账本。"
+          : `🔒 已写入秘密事实（仅 ${witnessIds.join("、")} 知情）。`,
+        "info",
+      );
     }
   }
 }
@@ -3077,9 +3264,15 @@ export async function actionSummarizeOldFloors(
 
   const branch = ctx.sessionManager.getBranch();
   const visibleMsgs = branch.filter((e) => {
-    if (e.type !== "message" || !e.message) return false;
-    if (e.message.role !== "user" && e.message.role !== "assistant") return false;
-    const fp = computeMessageFingerprint(e.message);
+    const m = normalizeBranchMessage(e);
+    if (!m) return false;
+    const isStoryFloor =
+      m.role === "user" ||
+      m.role === "assistant" ||
+      m.customType === "rp:rewrite" ||
+      m.customType === "rp:greeting";
+    if (!isStoryFloor) return false;
+    const fp = computeMessageFingerprint(m);
     return !state.hiddenEntryIds.has(e.id) && !state.hiddenFingerprints.has(fp);
   });
 
@@ -3121,8 +3314,9 @@ export async function actionSummarizeOldFloors(
   const targets = visibleMsgs.slice(0, count);
   const transcript = targets
     .map((e) => {
-      const role = e.message!.role === "user" ? state.currentPersona.name : card.identity.name;
-      return `[${role}] ${extractMsgPlain(e.message).slice(0, 500)}`;
+      const m = normalizeBranchMessage(e)!;
+      const role = m.role === "user" ? state.currentPersona.name : card.identity.name;
+      return `[${role}] ${extractMsgPlain(m).slice(0, 500)}`;
     })
     .join("\n");
 
@@ -3198,7 +3392,7 @@ export async function actionSummarizeOldFloors(
   rt.commitTx({
     kind: "hide_toggle",
     entryIds: targets.map((e) => e.id),
-    fingerprints: targets.map((e) => computeMessageFingerprint(e.message!)),
+    fingerprints: targets.map((e) => computeMessageFingerprint(normalizeBranchMessage(e)!)),
     hidden: true,
   });
   rt.refreshHud(ctx);
@@ -3332,19 +3526,20 @@ export async function actionGenerateLoreEntry(
     existingEntry.title = newEntry.title;
     existingEntry.keys = Array.from(new Set([...existingEntry.keys, ...newEntry.keys]));
     existingEntry.content = newEntry.content;
+    existingEntry.entities = extractEntryEntities(existingEntry.title, existingEntry.keys);
   } else {
     card.loreBook.entries.push(newEntry);
   }
   if (state.worldDir) {
     try {
       saveUpdatedCard(state.worldDir, card);
-      rt.reloadRuntime(ctx);
     } catch (err) {
       ctx.ui.notify(`保存世界书失败（本次会话仍生效）：${(err as Error).message}`, "warning");
     }
   } else {
     ctx.ui.notify("当前角色卡缺少持久化目录，新条目仅在本次会话内存中生效。", "warning");
   }
+  rt.refreshHud(ctx);
   ctx.ui.notify(`✅ 已将「${title}」收录进当前角色卡世界书（触发词：${keys.join("、")}）。`, "info");
 }
 
@@ -3777,7 +3972,10 @@ export async function actionUndoTx(rt: RpRuntimeHandle, ctx: PiExtensionContext,
     const latest = undoable[0]!;
     const ok = await ctx.ui.confirm("撤销最近一次状态变更？", `[T${latest.turn}] ${latest.summary}`);
     if (!ok) return;
-    rt.commitTx(latest.undoTx!);
+    const txToApply = latest.undoTx;
+    if (!txToApply) return;
+    latest.undoTx = undefined;
+    rt.commitTx(txToApply);
     rt.refreshHud(ctx);
     ctx.ui.notify(`↩ 已撤销：${latest.summary}`, "info");
     return;
@@ -3793,7 +3991,9 @@ export async function actionUndoTx(rt: RpRuntimeHandle, ctx: PiExtensionContext,
   const chosen = undoable[idx];
   if (!chosen?.undoTx) return;
 
-  rt.commitTx(chosen.undoTx);
+  const txToApply = chosen.undoTx;
+  chosen.undoTx = undefined;
+  rt.commitTx(txToApply);
   rt.refreshHud(ctx);
   ctx.ui.notify(`↩ 已反向撤销：[T${chosen.turn}] ${chosen.summary}`, "info");
 }
@@ -4099,7 +4299,7 @@ export async function actionRewriteLast(rt: RpRuntimeHandle, ctx: PiExtensionCon
   } else {
     const ok = await ctx.ui.confirm(
       `确认替换为改写版本？（原 ${original.length} 字 → 改写后 ${rewritten.length} 字，原楼层对模型隐藏）`,
-      rewritten.slice(0, 2000) + (rewritten.length > 600 ? "\n…（已截断预览）" : ""),
+      rewritten.slice(0, 2000) + (rewritten.length > 2000 ? "\n…（已截断预览）" : ""),
     );
     if (!ok) return;
   }
@@ -4379,7 +4579,6 @@ export async function actionInterlude(rt: RpRuntimeHandle, ctx: PiExtensionConte
     },
   };
   const interludeFp = computeMessageFingerprint(interludeMsg);
-  rt.commitTx({ kind: "hide_toggle", entryIds: [], fingerprints: [interludeFp], hidden: true });
   rt.pi.sendMessage(
     {
       customType: "rp:event",
@@ -4389,6 +4588,24 @@ export async function actionInterlude(rt: RpRuntimeHandle, ctx: PiExtensionConte
     },
     { triggerTurn: false },
   );
+  const postBranch = ctx.sessionManager.getBranch?.() ?? [];
+  const persistedEntryIds: string[] = [];
+  const persistedFps: string[] = [interludeFp];
+  for (let i = postBranch.length - 1; i >= Math.max(0, postBranch.length - 4); i--) {
+    const e = postBranch[i]!;
+    const nm = normalizeBranchMessage(e);
+    if (nm && nm.customType === "rp:event" && extractMsgPlain(nm).trim() === text) {
+      persistedEntryIds.push(e.id);
+      persistedFps.push(computeMessageFingerprint(nm));
+      break;
+    }
+  }
+  rt.commitTx({
+    kind: "hide_toggle",
+    entryIds: persistedEntryIds,
+    fingerprints: Array.from(new Set(persistedFps)),
+    hidden: true,
+  });
 
   if (typeof ctx.ui.editor === "function") {
     await ctx.ui.editor(`🎞 幕后插叙（仅读者可见，已对主角隔离）· ${promptTopic.slice(0, 22)}`, text);
@@ -4564,6 +4781,31 @@ interface PortableWorldSaveV1 {
     sceneObjective: string;
     pacingMode: PacingMode;
     antiGodmoding: boolean;
+    conditions?: SessionRpState["conditions"];
+    currentPersona?: SessionRpState["currentPersona"];
+    milestones?: string[];
+    notes?: SessionRpState["notes"];
+    loreOverrides?: SessionRpState["loreOverrides"];
+    loreSticky?: SessionRpState["loreSticky"];
+    loreCooldown?: SessionRpState["loreCooldown"];
+    loreConsumedOneShots?: string[];
+    inventoryNotes?: SessionRpState["inventoryNotes"];
+    archetype?: SessionRpState["archetype"];
+    modules?: SessionRpState["modules"];
+    sceneTension?: number;
+    workingContextPins?: SessionRpState["workingContextPins"];
+    workingContextMutes?: SessionRpState["workingContextMutes"];
+    turn?: number;
+    activeCharacters?: string[];
+    presetId?: string | null;
+    responseLength?: ResponseLengthMode;
+    narrativePov?: NarrativePovMode;
+    bannedPhrases?: string[];
+    cyoaChoices?: boolean;
+    innerMonologue?: boolean;
+    hudMode?: HudMode;
+    settlementMode?: SettlementMode;
+    sidecarModel?: string;
   };
 }
 
@@ -4646,6 +4888,31 @@ export async function actionExportWorldSave(
       sceneObjective: state.sceneObjective,
       pacingMode: state.pacingMode,
       antiGodmoding: Boolean((state as SessionRpState & { antiGodmoding?: boolean }).antiGodmoding),
+      conditions: state.conditions,
+      currentPersona: state.currentPersona,
+      milestones: Array.from(state.milestones),
+      notes: state.notes,
+      loreOverrides: state.loreOverrides,
+      loreSticky: state.loreSticky,
+      loreCooldown: state.loreCooldown,
+      loreConsumedOneShots: Array.from(state.loreConsumedOneShots),
+      inventoryNotes: state.inventoryNotes,
+      archetype: state.archetype,
+      modules: state.modules,
+      sceneTension: state.sceneTension,
+      workingContextPins: state.workingContextPins,
+      workingContextMutes: state.workingContextMutes,
+      turn: state.turn,
+      activeCharacters: state.activeCharacters,
+      presetId: state.presetId,
+      responseLength: state.responseLength,
+      narrativePov: state.narrativePov,
+      bannedPhrases: state.bannedPhrases,
+      cyoaChoices: state.cyoaChoices,
+      innerMonologue: state.innerMonologue,
+      hudMode: state.hudMode,
+      settlementMode: state.settlementMode,
+      sidecarModel: state.sidecarModel,
     },
   };
 
@@ -4757,15 +5024,25 @@ export async function actionImportWorldSave(
   const ok = await ctx.ui.confirm("确认导入世界存档快照？", summary);
   if (!ok) return;
 
-  // Apply spatio-temporal & pacing configuration
-  if (typeof snap.era === "string" && snap.era !== curState.era) {
+  // Apply spatio-temporal, milestones & config
+  const milestonesArr = Array.isArray(snap.milestones)
+    ? snap.milestones.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+    : [];
+  if ((typeof snap.era === "string" && snap.era !== curState.era) || milestonesArr.length > 0) {
     rt.commitTx({
       kind: "era_advance",
       fromEra: curState.era,
-      toEra: snap.era,
-      milestoneUnlocked: [],
+      toEra: typeof snap.era === "string" ? snap.era : curState.era,
+      milestoneUnlocked: milestonesArr,
       montageSummary: "import_save",
-      turn: curState.turn,
+      turn: typeof snap.turn === "number" && Number.isFinite(snap.turn) ? snap.turn : curState.turn,
+    });
+  }
+  if (snap.archetype && snap.modules && typeof snap.modules === "object") {
+    rt.commitTx({
+      kind: "profile_apply",
+      archetype: snap.archetype,
+      modules: { ...curState.modules, ...snap.modules },
     });
   }
   const dayDelta = typeof snap.day === "number" && Number.isFinite(snap.day) ? snap.day - curState.day : 0;
@@ -4822,7 +5099,8 @@ export async function actionImportWorldSave(
     }
   }
 
-  // Inventory (exact target quantity via delta)
+  // Inventory (exact target quantity via delta, preserving original inventoryNotes)
+  const invNotesMap = snap.inventoryNotes && typeof snap.inventoryNotes === "object" ? snap.inventoryNotes : {};
   if (snap.inventory && typeof snap.inventory === "object") {
     for (const [actorId, bag] of Object.entries(snap.inventory)) {
       if (!bag || typeof bag !== "object") continue;
@@ -4830,8 +5108,9 @@ export async function actionImportWorldSave(
         if (typeof qty !== "number" || !Number.isFinite(qty)) continue;
         const curQty = rt.getState().inventory[actorId]?.[item] ?? 0;
         const delta = qty - curQty;
-        if (delta !== 0) {
-          rt.commitTx({ kind: "inventory_patch", actorId, item, delta, note: "import_save" });
+        const origNote = invNotesMap[actorId]?.[item];
+        if (delta !== 0 || origNote) {
+          rt.commitTx({ kind: "inventory_patch", actorId, item, delta, ...(origNote ? { note: origNote } : {}) });
         }
       }
     }
@@ -4849,6 +5128,7 @@ export async function actionImportWorldSave(
         delta: (clk.value ?? 0) - curVal,
         max: Math.max(1, clk.max ?? 4),
         completed: Boolean(clk.completed),
+        ...(clk.onComplete ? { onComplete: clk.onComplete } : {}),
       });
     }
   }
@@ -4911,10 +5191,15 @@ export async function actionImportWorldSave(
     }
   }
 
-  // Beliefs
+  // Beliefs (deduplicate by id OR actorId+target+belief)
   for (const b of beliefsArr) {
     if (!b?.actorId || !b.belief) continue;
-    const already = b.id && rt.getState().beliefs.some((x) => x.id === b.id);
+    const targetVal = b.target || curState.currentPersona.name;
+    const already = rt.getState().beliefs.some((x) =>
+      b.id
+        ? x.id === b.id
+        : x.actorId === b.actorId && x.target === targetVal && x.belief === b.belief,
+    );
     if (!already) {
       rt.commitTx({
         kind: "belief_update",
@@ -4997,6 +5282,116 @@ export async function actionImportWorldSave(
   if (snap.voiceAnchors && typeof snap.voiceAnchors === "object") {
     for (const anchor of Object.values(snap.voiceAnchors)) {
       if (anchor?.actorId && anchor.backbone) rt.commitTx({ kind: "voice_anchor_upsert", anchor });
+    }
+  }
+
+  // Conditions (Buffs/Debuffs)
+  if (snap.conditions && typeof snap.conditions === "object") {
+    for (const cond of Object.values(snap.conditions)) {
+      if (cond?.id && cond.actorId && cond.label) {
+        rt.commitTx({ kind: "condition_upsert", condition: cond });
+      }
+    }
+  }
+
+  // Active Persona (including disguise, skills, secrets, loreEntries)
+  if (snap.currentPersona && typeof snap.currentPersona === "object" && snap.currentPersona.name) {
+    rt.commitTx({ kind: "persona_set", persona: snap.currentPersona });
+  }
+
+  // Director Notes
+  if (Array.isArray(snap.notes)) {
+    for (const note of snap.notes) {
+      if (note?.id && note.text) rt.commitTx({ kind: "note_set", note });
+    }
+  }
+
+  // Lorebook overrides & runtime timers/one-shots
+  if (snap.loreOverrides && typeof snap.loreOverrides === "object") {
+    for (const [entryId, enabled] of Object.entries(snap.loreOverrides)) {
+      rt.commitTx({ kind: "lore_toggle", entryId, enabled: Boolean(enabled) });
+    }
+  }
+  if (snap.loreSticky || snap.loreCooldown || Array.isArray(snap.loreConsumedOneShots)) {
+    rt.commitTx({
+      kind: "lore_runtime",
+      sticky: snap.loreSticky && typeof snap.loreSticky === "object" ? snap.loreSticky : rt.getState().loreSticky,
+      cooldown: snap.loreCooldown && typeof snap.loreCooldown === "object" ? snap.loreCooldown : rt.getState().loreCooldown,
+      consumedOneShots: Array.isArray(snap.loreConsumedOneShots)
+        ? snap.loreConsumedOneShots.filter((x): x is string => typeof x === "string")
+        : Array.from(rt.getState().loreConsumedOneShots),
+    });
+  }
+
+  // Scene Tension
+  if (typeof snap.sceneTension === "number" && Number.isFinite(snap.sceneTension)) {
+    rt.commitTx({ kind: "tension_set", value: snap.sceneTension, reason: "import_save" });
+  }
+
+  // Working Context Pins & Mutes
+  if (Array.isArray(snap.workingContextPins)) {
+    for (const pin of snap.workingContextPins) {
+      if (pin?.id && pin.text && pin.remainingTurns > 0) {
+        rt.commitTx({ kind: "working_context_pin", pin });
+      }
+    }
+  }
+  if (snap.workingContextMutes && typeof snap.workingContextMutes === "object") {
+    for (const [id, turns] of Object.entries(snap.workingContextMutes)) {
+      if (typeof turns === "number" && turns > 0) {
+        rt.commitTx({ kind: "working_context_mute", id, turns });
+      }
+    }
+  }
+
+  // Co-cast & Preset
+  if (Array.isArray(snap.activeCharacters) && snap.activeCharacters.length > 0) {
+    const cleanCast = snap.activeCharacters.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+    if (cleanCast.length > 0) rt.commitTx({ kind: "cast_set", slugs: cleanCast });
+  }
+  if (snap.presetId !== undefined) {
+    rt.commitTx({ kind: "preset_set", presetId: snap.presetId });
+  }
+
+  // Style / UX / Engine Config Patch
+  const cfgPatch: Extract<RpTxEntry, { kind: "config_patch" }> = { kind: "config_patch" };
+  let hasCfgPatch = false;
+  if (snap.responseLength === "concise" || snap.responseLength === "standard" || snap.responseLength === "novel") {
+    cfgPatch.responseLength = snap.responseLength;
+    hasCfgPatch = true;
+  }
+  if (snap.narrativePov === "auto" || snap.narrativePov === "second" || snap.narrativePov === "third" || snap.narrativePov === "first_char") {
+    cfgPatch.narrativePov = snap.narrativePov;
+    hasCfgPatch = true;
+  }
+  if (Array.isArray(snap.bannedPhrases)) {
+    cfgPatch.bannedPhrases = snap.bannedPhrases.filter((x): x is string => typeof x === "string");
+    hasCfgPatch = true;
+  }
+  if (typeof snap.cyoaChoices === "boolean") {
+    cfgPatch.cyoaChoices = snap.cyoaChoices;
+    hasCfgPatch = true;
+  }
+  if (typeof snap.innerMonologue === "boolean") {
+    cfgPatch.innerMonologue = snap.innerMonologue;
+    hasCfgPatch = true;
+  }
+  if (snap.hudMode === "minimal" || snap.hudMode === "full" || snap.hudMode === "off") {
+    cfgPatch.hudMode = snap.hudMode;
+    hasCfgPatch = true;
+  }
+  if (snap.settlementMode === "off" || snap.settlementMode === "tool-assisted" || snap.settlementMode === "sidecar-light") {
+    cfgPatch.settlementMode = snap.settlementMode;
+    hasCfgPatch = true;
+  }
+  if (snap.sidecarModel !== undefined) {
+    cfgPatch.sidecarModel = snap.sidecarModel || null;
+    hasCfgPatch = true;
+  }
+  if (hasCfgPatch) {
+    rt.commitTx(cfgPatch);
+    if (cfgPatch.settlementMode !== undefined) {
+      rt.activateRpTools();
     }
   }
 

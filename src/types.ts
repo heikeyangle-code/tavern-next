@@ -848,6 +848,7 @@ export interface TxAuditRecord {
   summary: string;
   source: "user" | "tool" | "sidecar" | "system";
   undoTx?: RpTxEntry;
+  undone?: boolean;
 }
 
 export interface LoreRecallTraceItem {

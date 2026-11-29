@@ -273,7 +273,20 @@ export function parseAndValidateInlineDelta(
 
     if (key === "clue" || key === "evidence") {
       // Lightweight Mystery Clue Deduction entry (stored as tagged bi-temporal fact with [线索] prefix)
-      const [clueText, linkPart] = val.split("|").map((s) => s.trim());
+      let rawVal = val;
+      let witnessIds: "public" | string[] = Array.from(new Set(["player", ...state.presentNpcs]));
+      const wMatch = /\[witness(?:es)?[:：]\s*([^\]]+)\]/i.exec(rawVal);
+      if (wMatch) {
+        rawVal = rawVal.replace(wMatch[0], "").trim();
+        const rawW = wMatch[1]!.trim();
+        if (/^(?:public|all|所有人)$/i.test(rawW)) {
+          witnessIds = "public";
+        } else {
+          const parsedW = rawW.split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
+          if (parsedW.length > 0) witnessIds = parsedW;
+        }
+      }
+      const [clueText, linkPart] = rawVal.split("|").map((s) => s.trim());
       if (!clueText) continue;
       const clueEnts = registry
         ? registry.extractEntitiesFromText(`${clueText} ${linkPart ?? ""}`, state.presentNpcs, 6)
@@ -286,7 +299,7 @@ export function parseAndValidateInlineDelta(
           id,
           statement: `[线索] ${clueText}${linkPart ? `（指向：${linkPart}）` : ""}`,
           entities: clueEnts.slice(0, 6),
-          witnessIds: "public",
+          witnessIds,
           validFromTurn: state.turn,
           validUntilTurn: null,
         },
@@ -333,12 +346,8 @@ export function parseAndValidateInlineDelta(
             }
             return out.length > 0 ? out.slice(0, 6) : state.presentNpcs.slice(0, 4);
           })();
-      // Auto-invalidate directly superseded older facts on high entity+token overlap
-      const superseded = findSupersededFactsForStatement(state, statement, extractedEnts, registry);
-      for (const oldF of superseded) {
-        txs.push({ kind: "fact_invalidate", factId: oldF.id, validUntilTurn: state.turn, reason: "auto_superseded" });
-      }
       const id = `fact_t${state.turn}_d${txs.length}`;
+      const superseded = findSupersededFactsForStatement(state, statement, extractedEnts, registry);
       txs.push({
         kind: "fact_add",
         fact: {
@@ -350,6 +359,15 @@ export function parseAndValidateInlineDelta(
           validUntilTurn: null,
         },
       });
+      for (const oldF of superseded) {
+        txs.push({
+          kind: "fact_invalidate",
+          factId: oldF.id,
+          validUntilTurn: state.turn,
+          supersededBy: id,
+          reason: "auto_superseded",
+        });
+      }
       applied.push(`fact:${statement.slice(0, 16)}`);
       continue;
     }
@@ -752,7 +770,7 @@ export function parseAndValidateInlineDelta(
               label,
               effect: effectParts.length > 0 ? effectParts.join("；") : undefined,
               remainingTurns,
-              appliedTurn: state.turn,
+              appliedTurn: state.turn + 1,
             },
           });
           applied.push(`cond:${actor}.${label}`);
@@ -803,6 +821,20 @@ export function parseAndValidateInlineDelta(
         reason: "inline_delta",
       });
       applied.push(`spatial:${cleanSpatial.slice(0, 16) || "(clear)"}`);
+      continue;
+    }
+
+    if (key === "tension" || key === "scene_tension") {
+      const m = /^([+-])?\s*(\d+)$/.exec(val);
+      if (m) {
+        const sign = m[1];
+        const num = Number(m[2]);
+        const base = state.sceneTension ?? 3;
+        const nextVal = sign === "+" ? base + num : sign === "-" ? base - num : num;
+        const clamped = Math.max(0, Math.min(10, Math.round(nextVal)));
+        txs.push({ kind: "tension_set", value: clamped, reason: "inline_delta" });
+        applied.push(`tension=${clamped}`);
+      }
       continue;
     }
 

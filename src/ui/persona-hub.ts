@@ -21,6 +21,7 @@ import { deletePersona, loadPersonas, savePersona } from "../storage/workspace-s
 import { saveUiPrefs } from "./file-picker.js";
 import { canCompleteWithRegistry, completeWithRegistry, extractJsonObject, resolveSidecarModel } from "../engine/llm-helper.js";
 import { extractEntryEntities } from "../parser/lore-compiler.js";
+import { syncPersonaGameplayState } from "./actions.js";
 
 export interface PersonaHubRuntime {
   getState(): SessionRpState;
@@ -85,13 +86,16 @@ function commitPersonaAndSave(
   ctx: PiExtensionContext,
   persona: PersonaProfile,
   switchActive: boolean,
+  mode: "switch" | "edit" = "switch",
 ): void {
   const updated: PersonaProfile = { ...persona, updatedAt: new Date().toISOString() };
   savePersona(ctx.cwd, updated, "library");
   if (switchActive) {
     saveUiPrefs({ lastPersonaId: updated.id });
     if (rt.getState().active) {
+      const prevPersona = rt.getState().currentPersona;
       rt.commitTx({ kind: "persona_set", persona: updated });
+      syncPersonaGameplayState(rt, updated, { prevPersona, mode });
       rt.refreshHud(ctx);
     }
   }
@@ -399,7 +403,7 @@ async function editPersonaFlow(
 
   const persistIfActive = () => {
     const isCurrent = rt.getState().currentPersona.id === draft.id;
-    commitPersonaAndSave(rt, ctx, draft, isCurrent);
+    commitPersonaAndSave(rt, ctx, draft, isCurrent, "edit");
   };
 
   while (true) {

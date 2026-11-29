@@ -373,3 +373,121 @@ test("v8.5: Dramatic Irony Canonization isolates interlude secret from PCView wh
   assert.ok(!pcText.includes("密信"), "PCView must NOT leak off-screen interlude secret");
   assert.ok(dirText.includes("密信"), "DirectorView MUST retain canonized interlude secret");
 });
+
+// ---------------------------------------------------------------------------
+// v9.0: Full closed-loop audit regressions (P0 + P1 end-to-end verification)
+// ---------------------------------------------------------------------------
+import { attachZone3ToMessages } from "../src/context/zone-builder.js";
+import { buildConsolidationPrompt } from "../src/memory/consolidator.js";
+
+test("v9.0-1: readerOnly interlude is unconditionally stripped from IC messages even with empty hide sets", () => {
+  const msgs = [
+    { role: "user", content: "我走向码头" },
+    {
+      role: "custom",
+      customType: "rp:event",
+      content: "【幕后秘密】反派把密信藏在供桌下",
+      timestamp: 1700000000000,
+      details: { kind: "interlude", readerOnly: true },
+    },
+    { role: "assistant", content: "雨越下越大。" },
+  ];
+  const out = attachZone3ToMessages(msgs as any, "<zone3/>", new Set(), new Set());
+  assert.ok(!out.some((m) => String(m.content).includes("供桌下")), "readerOnly interlude must NEVER leak into IC messages");
+});
+
+test("v9.0-2: causal-bus stat_patch(add) uses post-patch total, physical_patch normal clears condition & commitment fulfilled ripples", () => {
+  const st = createInitialRpState();
+  st.active = true;
+  st.turn = 10;
+  st.sceneTension = 6;
+  st.cfsmDefs["老蔡"] = {
+    好感: { axis: "好感", initial: "中立", states: ["敌对", "戒备", "中立", "信任", "挚友"], transitions: { 敌对: ["戒备"], 戒备: ["敌对", "中立"], 中立: ["戒备", "信任"], 信任: ["中立", "挚友"], 挚友: ["信任"] } },
+  };
+  st.cfsmStates["老蔡"] = {
+    好感: { actorId: "老蔡", axis: "好感", state: "中立", updatedTurn: 5 },
+  };
+  st.statBounds["老蔡"] = { 好感: { min: 0, max: 100 } };
+  st.stats["老蔡"] = { 好感: 65 };
+
+  // Apply stat_patch op:"add" +5 -> total 80 (80% -> should advance toward 信任, NOT regress to 敌对!)
+  const addTx: RpTxEntry = { kind: "stat_patch", actorId: "老蔡", key: "好感", op: "add", value: 5 };
+  applyRpTx(st, addTx);
+  const derivedStat = evaluateCausalCascades({ state: st, prevLocation: "", tx: addTx });
+  const cfsmTx = derivedStat.find((t) => t.kind === "cfsm_transition");
+  assert.ok(cfsmTx && cfsmTx.kind === "cfsm_transition", "Expected CFSM advance on 80/100");
+  assert.equal(cfsmTx.to, "信任", `Should advance 中立->信任 on 80/100, got ${cfsmTx.to}`);
+
+  // Physical injury creates canonical condition ID and normal clears it
+  const hurtTx: RpTxEntry = { kind: "physical_patch", snapshot: { actorId: "player", condition: "左臂重伤", updatedTurn: 10 } };
+  applyRpTx(st, hurtTx);
+  const hurtDerived = evaluateCausalCascades({ state: st, prevLocation: "", tx: hurtTx });
+  for (const d of hurtDerived) applyRpTx(st, d);
+  assert.ok(st.conditions["player::左臂重伤"], "Expected canonical player::左臂重伤 condition");
+
+  const healTx: RpTxEntry = { kind: "physical_patch", snapshot: { actorId: "player", condition: "正常", updatedTurn: 11 } };
+  applyRpTx(st, healTx);
+  const healDerived = evaluateCausalCascades({ state: st, prevLocation: "", tx: healTx });
+  for (const d of healDerived) applyRpTx(st, d);
+  assert.equal(st.conditions["player::左臂重伤"], undefined, "Healing to 正常 must clear phys condition");
+
+  // Commitment fulfilled reduces sceneTension
+  const fulfillTx: RpTxEntry = {
+    kind: "commitment_upsert",
+    commitment: {
+      id: "cmt_1",
+      actor: "player",
+      target: "老蔡",
+      promise: "送回密信",
+      createdTurn: 8,
+      status: "fulfilled",
+    },
+  };
+  applyRpTx(st, fulfillTx);
+  const fulfillDerived = evaluateCausalCascades({ state: st, prevLocation: "", tx: fulfillTx });
+  assert.ok(fulfillDerived.some((t) => t.kind === "tension_set" && t.value === 5), "Fulfilled commitment should lower sceneTension by 1");
+});
+
+test("v9.0-3: persona_set detects voiceStyle edit, 1-turn condition survives same-turn clock_tick, location_set clears spatialNotes & consolidator keeps newest 40 facts", () => {
+  const st = createInitialRpState();
+  st.active = true;
+  st.turn = 5;
+  st.location = "老码头";
+  st.spatialNotes = "墙角有偷听孔";
+
+  // 1. Mid-session voiceStyle edit marks personaChangedMidSession = true
+  applyRpTx(st, {
+    kind: "persona_set",
+    persona: { ...st.currentPersona, voiceStyle: "冷峻寡言，惜字如金" },
+  });
+  assert.equal(st.personaChangedMidSession, true, "Editing voiceStyle must trigger Zone 3 active persona injection");
+
+  // 2. 1-turn inline-delta condition (appliedTurn = turn+1) survives same-turn clock_tick
+  applyRpTx(st, {
+    kind: "condition_upsert",
+    condition: { id: "player::眩晕", actorId: "player", label: "眩晕", remainingTurns: 1, appliedTurn: st.turn + 1 },
+  });
+  applyRpTx(st, { kind: "clock_tick", beatDelta: 1 });
+  assert.ok(st.conditions["player::眩晕"], "1-turn condition must survive same-turn clock_tick");
+  assert.equal(st.conditions["player::眩晕"]!.remainingTurns, 1);
+
+  // 3. Moving to a new location clears stale spatialNotes
+  applyRpTx(st, { kind: "location_set", location: "城隍庙", presentNpcs: [] });
+  assert.equal(st.spatialNotes, "", "Moving to a new location must clear stale spatialNotes");
+
+  // 4. Consolidator prompt keeps the 40 NEWEST facts (not oldest)
+  st.turn = 60;
+  for (let i = 1; i <= 50; i++) {
+    st.facts.set(`f_${i}`, {
+      id: `f_${i}`,
+      statement: `事件序号_${i}`,
+      validFromTurn: i,
+      validUntilTurn: null,
+      witnessIds: "public",
+      entities: [],
+    });
+  }
+  const { userPrompt } = buildConsolidationPrompt(st);
+  assert.ok(userPrompt.includes("事件序号_50"), "Consolidator must include newest fact #50");
+  assert.ok(!userPrompt.includes("事件序号_1\n"), "Consolidator must drop oldest fact #1 when >40 facts");
+});

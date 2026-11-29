@@ -83,6 +83,40 @@ function isUndoTx(tx: RpTxEntry): boolean {
   return rec.reason === "undo" || rec.note === "undo";
 }
 
+function isSamePersona(a: PersonaProfile, b: PersonaProfile): boolean {
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.description === b.description &&
+    (a.title ?? "") === (b.title ?? "") &&
+    (a.pronouns ?? "") === (b.pronouns ?? "") &&
+    (a.appearance ?? "") === (b.appearance ?? "") &&
+    (a.defaultAttire ?? "") === (b.defaultAttire ?? "") &&
+    (a.voiceStyle ?? "") === (b.voiceStyle ?? "") &&
+    JSON.stringify(a.skills ?? []) === JSON.stringify(b.skills ?? [])
+  );
+}
+
+function markAuditEntryUndone(state: SessionRpState, tx: RpTxEntry): void {
+  const txJson = JSON.stringify(tx);
+  for (let i = state.auditLog.length - 1; i >= 0; i--) {
+    const rec = state.auditLog[i]!;
+    if (!rec.undone && rec.undoTx && JSON.stringify(rec.undoTx) === txJson) {
+      rec.undone = true;
+      rec.undoTx = undefined;
+      return;
+    }
+  }
+  for (let i = state.auditLog.length - 1; i >= 0; i--) {
+    const rec = state.auditLog[i]!;
+    if (!rec.undone && rec.undoTx && rec.undoTx.kind === tx.kind) {
+      rec.undone = true;
+      rec.undoTx = undefined;
+      return;
+    }
+  }
+}
+
 const DEFAULT_PERSONA: PersonaProfile = {
   id: "default",
   name: "旅人",
@@ -211,6 +245,9 @@ function inferSourceFromReason(reason?: string): TxAuditRecord["source"] {
 }
 
 export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
+  if (isUndoTx(tx)) {
+    markAuditEntryUndone(state, tx);
+  }
   switch (tx.kind) {
     case "bind": {
       const prevPersona = state.initialPersona ?? (state.currentPersona.id !== "default" ? state.currentPersona : null);
@@ -260,18 +297,10 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
         state.initialPersona = { ...tx.persona };
         state.personaChangedMidSession = false;
       } else if (state.initialPersona) {
-        const isOriginal =
-          state.initialPersona.id === tx.persona.id &&
-          state.initialPersona.name === tx.persona.name &&
-          state.initialPersona.description === tx.persona.description;
-        state.personaChangedMidSession = !isOriginal;
+        state.personaChangedMidSession = !isSamePersona(state.initialPersona, tx.persona);
       } else if (state.initialPersona === null && state.turn > 0) {
         state.initialPersona = { ...state.currentPersona };
-        const isOriginal =
-          state.initialPersona.id === tx.persona.id &&
-          state.initialPersona.name === tx.persona.name &&
-          state.initialPersona.description === tx.persona.description;
-        state.personaChangedMidSession = !isOriginal;
+        state.personaChangedMidSession = !isSamePersona(state.initialPersona, tx.persona);
       }
       state.currentPersona = { ...tx.persona };
       break;
@@ -340,9 +369,10 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
         if (state.encounter) {
           state.encounter = { ...state.encounter, round: state.encounter.round + 1 };
         }
-        // Auto-tick & expire timed conditions (Buff/Debuff)
+        // Auto-tick & expire timed conditions (Buff/Debuff); skip conditions applied for this/future turn
         for (const [cid, cond] of Object.entries(state.conditions)) {
           if (cond.remainingTurns !== null) {
+            if (cond.appliedTurn >= state.turn) continue;
             const nextRem = cond.remainingTurns - 1;
             if (nextRem <= 0) {
               delete state.conditions[cid];
@@ -353,6 +383,13 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
             } else {
               state.conditions[cid] = { ...cond, remainingTurns: nextRem };
             }
+          }
+        }
+        // Calm-turn sceneTension decay (-1 toward baseline 3 every 2 calm turns when no encounter is active)
+        if (!state.encounter && state.turn % 2 === 0) {
+          const curTension = state.sceneTension ?? 3;
+          if (curTension > 3) {
+            state.sceneTension = curTension - 1;
           }
         }
         // Auto-evict temporary Working Context pins & mutes (REM / memory governance TTL)
@@ -389,6 +426,7 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
       const prevCleanPlace = normalizePlaceName(prevLoc);
       const nextCleanPlace = normalizePlaceName(tx.location);
       if (prevCleanPlace && nextCleanPlace && prevCleanPlace.toLowerCase() !== nextCleanPlace.toLowerCase()) {
+        state.spatialNotes = "";
         const rid = makeRouteId(prevCleanPlace, nextCleanPlace);
         if (!state.locationGraph[rid]) {
           state.locationGraph[rid] = {
@@ -493,6 +531,7 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
             turn: state.turn,
           },
         });
+        runStoryletCascade(state, true);
       }
       break;
     }
@@ -565,7 +604,7 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
       } else {
         state.inventory[tx.actorId]![tx.item] = nextVal;
         const cleanNote = (tx.note ?? "").trim();
-        if (cleanNote && !["panel", "undo", "system", "sidecar", "inline_delta", "tool"].includes(cleanNote.toLowerCase())) {
+        if (cleanNote && !["panel", "undo", "system", "sidecar", "inline_delta", "tool", "import_save"].includes(cleanNote.toLowerCase())) {
           if (!state.inventoryNotes) state.inventoryNotes = {};
           if (!state.inventoryNotes[tx.actorId]) state.inventoryNotes[tx.actorId] = {};
           state.inventoryNotes[tx.actorId]![tx.item] = cleanNote;
@@ -579,6 +618,7 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
           source: src,
           undoTx: { kind: "inventory_patch", actorId: tx.actorId, item: tx.item, delta: -appliedDelta, note: "undo" },
         });
+        runStoryletCascade(state, true);
       }
       break;
     }
@@ -687,7 +727,7 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
 
     case "fact_invalidate": {
       const existing = state.facts.get(tx.factId);
-      if (existing) {
+      if (existing && existing.validUntilTurn === null) {
         state.facts.set(tx.factId, {
           ...existing,
           validUntilTurn: tx.validUntilTurn,
@@ -720,6 +760,7 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
             )
           : -1;
       const existingIdx = existingById >= 0 ? existingById : existingByPair;
+      const prevBelief = existingIdx >= 0 ? { ...state.beliefs[existingIdx]! } : undefined;
       const id =
         tx.id ??
         (existingIdx >= 0 && state.beliefs[existingIdx]?.id
@@ -745,7 +786,9 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
         pushAudit(state, {
           summary: `印象 ${tx.actorId}→${tx.target}: ${tx.belief.slice(0, 26)}`,
           source: state.settlementMode === "tool-assisted" ? "tool" : "sidecar",
-          undoTx: { kind: "belief_remove", id },
+          undoTx: prevBelief
+            ? ({ kind: "belief_update", ...prevBelief, reason: "undo" } as RpTxEntry)
+            : ({ kind: "belief_remove", id, reason: "undo" } as RpTxEntry),
         });
       }
       break;
@@ -828,7 +871,9 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
         pushAudit(state, {
           summary: `因果回响(${tx.echo.status === "resolved" ? "已兑现" : tx.echo.weight}): ${tx.echo.choice.slice(0, 22)}`,
           source: state.settlementMode === "tool-assisted" ? "tool" : "sidecar",
-          undoTx: prev ? ({ kind: "consequence_upsert", echo: prev, reason: "undo" } as RpTxEntry) : undefined,
+          undoTx: prev
+            ? ({ kind: "consequence_upsert", echo: prev, reason: "undo" } as RpTxEntry)
+            : ({ kind: "consequence_delete", echoId: tx.echo.id, reason: "undo" } as RpTxEntry),
         });
       }
       break;
@@ -874,52 +919,12 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
       state.commitments.set(tx.commitment.id, { ...tx.commitment });
       if (!isUndoTx(tx)) {
         state.lastMeaningfulProgressTurn = state.turn;
-        const falloutNotes: string[] = [];
-        if (tx.commitment.status === "broken" && prev?.status !== "broken") {
-          const hctx = getHygieneCtx(state);
-          const actorCanon = canonicalizeActorName(tx.commitment.actor, hctx) ?? tx.commitment.actor.trim();
-          const targetCanon = canonicalizeActorName(tx.commitment.target, hctx) ?? tx.commitment.target.trim();
-          const bondKey = makePairBondKey(actorCanon, targetCanon);
-          const existingBond = state.pairBonds[bondKey];
-          if (existingBond) {
-            const nextTension = Math.max(-100, Math.min(100, existingBond.tension - 15));
-            const wasExtreme = Math.abs(existingBond.tension) >= 60;
-            const isExtreme = Math.abs(nextTension) >= 60;
-            state.pairBonds[bondKey] = {
-              ...existingBond,
-              tension: nextTension,
-              updatedTurn: state.turn,
-              ...(isExtreme ? { lastCrisisTurn: !wasExtreme || nextTension !== existingBond.tension ? state.turn : (existingBond.lastCrisisTurn ?? state.turn) } : {}),
-            };
-            falloutNotes.push(`关系${existingBond.actorA}↔${existingBond.actorB} -15`);
-          } else {
-            const targetLow = tx.commitment.target.trim().toLowerCase();
-            const actorLow = tx.commitment.actor.trim().toLowerCase();
-            const matchedFacKey = Object.keys(state.factions).find(
-              (fk) => fk.toLowerCase() === targetLow || fk.toLowerCase() === actorLow,
-            );
-            if (matchedFacKey) {
-              const fac = state.factions[matchedFacKey]!;
-              const nextStanding = Math.max(-100, Math.min(100, fac.standing - 10));
-              const nextStance =
-                nextStanding <= -50 ? "敌对" : nextStanding <= -15 ? "戒备" : nextStanding >= 50 ? "盟友" : nextStanding >= 15 ? "友善" : "中立";
-              const nowPressured = fac.heat >= 4 || nextStanding <= -50;
-              state.factions[matchedFacKey] = {
-                ...fac,
-                standing: nextStanding,
-                stance: nextStance,
-                updatedTurn: state.turn,
-                ...(nowPressured ? { lastPressureTurn: state.turn } : {}),
-              };
-              falloutNotes.push(`势力${matchedFacKey} 声望-10`);
-            }
-          }
-        }
-        const suffix = falloutNotes.length > 0 ? ` → ${falloutNotes.join(" · ")}` : "";
         pushAudit(state, {
-          summary: `约定(${tx.commitment.status === "fulfilled" ? "已履约" : tx.commitment.status === "broken" ? "已违约" : "生效"}): ${tx.commitment.actor}→${tx.commitment.promise.slice(0, 18)}${suffix}`,
+          summary: `约定(${tx.commitment.status === "fulfilled" ? "已履约" : tx.commitment.status === "broken" ? "已违约" : "生效"}): ${tx.commitment.actor}→${tx.commitment.promise.slice(0, 18)}`,
           source: state.settlementMode === "tool-assisted" ? "tool" : "sidecar",
-          undoTx: prev ? ({ kind: "commitment_upsert", commitment: prev, reason: "undo" } as RpTxEntry) : undefined,
+          undoTx: prev
+            ? ({ kind: "commitment_upsert", commitment: prev, reason: "undo" } as RpTxEntry)
+            : ({ kind: "commitment_delete", commitmentId: tx.commitment.id, reason: "undo" } as RpTxEntry),
         });
       }
       break;
@@ -962,8 +967,11 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
         pushAudit(state, {
           summary: `势力 ${key}: 声望 ${standing >= 0 ? `+${standing}` : standing} · 警戒 ${heat}/6`,
           source: state.settlementMode === "tool-assisted" ? "tool" : "sidecar",
-          undoTx: prev ? ({ kind: "faction_upsert", faction: prev, reason: "undo" } as RpTxEntry) : undefined,
+          undoTx: prev
+            ? ({ kind: "faction_upsert", faction: prev, reason: "undo" } as RpTxEntry)
+            : ({ kind: "faction_delete", name: key, reason: "undo" } as RpTxEntry),
         });
+        runStoryletCascade(state, true);
       }
       break;
     }
@@ -998,9 +1006,13 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
     }
 
     case "encounter_set": {
+      const prevEnc = state.encounter;
       state.encounter = tx.encounter ? { ...tx.encounter } : null;
       if (!isUndoTx(tx)) {
         state.lastMeaningfulProgressTurn = state.turn;
+        if (prevEnc && !tx.encounter) {
+          state.sceneTension = Math.max(0, (state.sceneTension ?? 3) - 2);
+        }
         pushAudit(state, {
           summary: tx.encounter ? `⚔ 遭遇战开始: ${tx.encounter.title}` : "⚔ 遭遇战结束",
           source: state.settlementMode === "tool-assisted" ? "tool" : "sidecar",
@@ -1087,7 +1099,21 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
           });
         }
       } else if (tx.spatialNotes !== undefined) {
-        state.spatialNotes = tx.spatialNotes.trim();
+        const prevSpatial = state.spatialNotes;
+        const nextSpatial = tx.spatialNotes.trim();
+        state.spatialNotes = nextSpatial;
+        if (!isUndoTx(tx) && prevSpatial !== nextSpatial) {
+          pushAudit(state, {
+            summary: `空间备注: ${nextSpatial ? nextSpatial.slice(0, 32) : "(清空)"}`,
+            source: inferSourceFromReason(tx.reason),
+            undoTx: {
+              kind: "physical_patch",
+              snapshot: { actorId: "", updatedTurn: state.turn },
+              spatialNotes: prevSpatial,
+              reason: "undo",
+            },
+          });
+        }
       }
       break;
     }
@@ -1104,7 +1130,7 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
           source: state.settlementMode === "tool-assisted" ? "tool" : "sidecar",
           undoTx: prev
             ? ({ kind: "agenda_upsert", agenda: prev, reason: "undo" } as RpTxEntry)
-            : { kind: "agenda_delete", actorId: actor },
+            : ({ kind: "agenda_delete", actorId: actor, reason: "undo" } as RpTxEntry),
         });
       }
       break;
@@ -1158,7 +1184,7 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
           source: state.settlementMode === "tool-assisted" ? "tool" : "sidecar",
           undoTx: prev
             ? ({ kind: "pair_bond_upsert", bond: prev, reason: "undo" } as RpTxEntry)
-            : { kind: "pair_bond_delete", id },
+            : ({ kind: "pair_bond_delete", id, reason: "undo" } as RpTxEntry),
         });
         if (bondEffects.length > 0) runStoryletCascade(state, true);
       }

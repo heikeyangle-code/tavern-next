@@ -51,6 +51,7 @@ export interface DashboardRuntime {
   getCard(): CompiledCard | null;
   getExtraCastCards(): CompiledCard[];
   getLastXRay(): ContextXRaySnapshot | null;
+  getAllActiveLoreEntries?(): CompiledLoreEntry[];
   commitTx(tx: RpTxEntry): void;
   reloadRuntime(ctx: PiExtensionContext): void;
   refreshHud(ctx: PiExtensionContext): void;
@@ -118,9 +119,13 @@ function formatUndoSummary(summary: string): string {
 }
 
 function getAllLore(rt: DashboardRuntime): CompiledLoreEntry[] {
+  if (typeof rt.getAllActiveLoreEntries === "function") {
+    return rt.getAllActiveLoreEntries();
+  }
   const card = rt.getCard();
   if (!card) return [];
-  return [...card.loreBook.entries, ...rt.getExtraCastCards().flatMap((c) => c.loreBook.entries)];
+  const personaLore = rt.getState().currentPersona?.loreEntries ?? [];
+  return [...personaLore, ...card.loreBook.entries, ...rt.getExtraCastCards().flatMap((c) => c.loreBook.entries)];
 }
 
 async function editLongText(ctx: PiExtensionContext, title: string, initial: string): Promise<string | undefined> {
@@ -264,6 +269,7 @@ async function openStoryletsManager(rt: DashboardRuntime, ctx: PiExtensionContex
           createdTurn: s.turn,
         },
       });
+      rt.refreshHud(ctx);
       ctx.ui.notify(`已添加剧情卡「${title}」`, "info");
       continue;
     }
@@ -282,16 +288,21 @@ async function openStoryletsManager(rt: DashboardRuntime, ctx: PiExtensionContex
       const edited = (await editLongText(ctx, `编辑剧情卡「${chosen.title}」`, chosen.triggerPrompt))?.trim();
       if (edited) {
         rt.commitTx({ kind: "storylet_upsert", storylet: { ...chosen, triggerPrompt: edited } });
+        rt.refreshHud(ctx);
         ctx.ui.notify("已更新剧情卡内容。", "info");
       }
     } else if (act.startsWith("🔥")) {
       rt.commitTx({ kind: "storylet_upsert", storylet: { ...chosen, status: "triggered" } });
+      rt.refreshHud(ctx);
     } else if (act.startsWith("⏳") || act.startsWith("↺")) {
       rt.commitTx({ kind: "storylet_upsert", storylet: { ...chosen, status: "armed" } });
+      rt.refreshHud(ctx);
     } else if (act.startsWith("✅")) {
       rt.commitTx({ kind: "storylet_upsert", storylet: { ...chosen, status: "completed" } });
+      rt.refreshHud(ctx);
     } else if (act.startsWith("🗑")) {
       rt.commitTx({ kind: "storylet_delete", storyletId: chosen.id });
+      rt.refreshHud(ctx);
       ctx.ui.notify(`已删除剧情卡「${chosen.title}」`, "info");
     }
   }
@@ -317,6 +328,7 @@ async function openFlagsAndModulesManager(rt: DashboardRuntime, ctx: PiExtension
       const name = (await ctx.ui.input("Flag 名称（如：身负通缉、已获密钥）", ""))?.trim();
       if (name) {
         rt.commitTx({ kind: "flag_set", flag: name, value: true });
+        rt.refreshHud(ctx);
         ctx.ui.notify(`已启用状态标记：${name}`, "info");
       }
     } else if (sub.startsWith("⚙ 模块[")) {
@@ -331,6 +343,7 @@ async function openFlagsAndModulesManager(rt: DashboardRuntime, ctx: PiExtension
     } else {
       const name = sub.replace(/^[●○]\s+[开关]\s+/, "");
       rt.commitTx({ kind: "flag_set", flag: name, value: !Boolean(s.flags[name]) });
+      rt.refreshHud(ctx);
     }
   }
 }
@@ -685,6 +698,7 @@ async function openEncounterManager(rt: DashboardRuntime, ctx: PiExtensionContex
       const nextStakes = await ctx.ui.input("修改冲突筹码/风险", enc.stakes);
       if (nextStakes !== undefined) {
         rt.commitTx({ kind: "encounter_set", encounter: { ...enc, stakes: nextStakes.trim() } });
+        rt.refreshHud(ctx);
       }
     } else if (pick.startsWith("👥")) {
       const nextP = await ctx.ui.input("修改参与方（逗号分隔）", combatantNames.join(", "));
@@ -695,9 +709,11 @@ async function openEncounterManager(rt: DashboardRuntime, ctx: PiExtensionContex
           .filter(Boolean)
           .map((name) => ({ name }));
         rt.commitTx({ kind: "encounter_set", encounter: { ...enc, combatants } });
+        rt.refreshHud(ctx);
       }
     } else if (pick.startsWith("⏩")) {
       rt.commitTx({ kind: "encounter_set", encounter: { ...enc, round: enc.round + 1 } });
+      rt.refreshHud(ctx);
     } else if (pick.startsWith("✅")) {
       const ok = await ctx.ui.confirm("结束冲突局势", `确认结束「${enc.title}」？`);
       if (ok) {
@@ -2955,6 +2971,7 @@ export async function openQuestBoard(rt: DashboardRuntime, ctx: PiExtensionConte
       const ok = await ctx.ui.confirm("回收伏笔", `将伏笔「${hook.summary}」标记为已回收？`);
       if (ok) {
         rt.commitTx({ kind: "foresight_upsert", hook: { ...hook, status: "paid_off" } });
+        rt.refreshHud(ctx);
         ctx.ui.notify("🪝 伏笔已标记回收。", "info");
       }
       continue;

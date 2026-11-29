@@ -14,7 +14,7 @@
   <img alt="角色卡兼容" src="https://img.shields.io/badge/%E8%A7%92%E8%89%B2%E5%8D%A1-V1%20%7C%20V2%20%7C%20V3%20%7C%20CHARX-2563EB?style=flat-square&labelColor=0F172A">
   <img alt="Pi SDK" src="https://img.shields.io/badge/Pi%20SDK-v1.7%2B-2563EB?style=flat-square&labelColor=0F172A">
   <img alt="零外部依赖" src="https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E4%BE%9D%E8%B5%96-Zero%20Deps-059669?style=flat-square&labelColor=0F172A">
-  <img alt="自动化测试" src="https://img.shields.io/badge/%E8%87%AA%E5%8A%A8%E5%8C%96%E6%B5%8B%E8%AF%95-88%20Passing-059669?style=flat-square&labelColor=0F172A">
+  <img alt="自动化测试" src="https://img.shields.io/badge/%E8%87%AA%E5%8A%A8%E5%8C%96%E6%B5%8B%E8%AF%95-92%20Passing-059669?style=flat-square&labelColor=0F172A">
   <img alt="MIT License" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-475569?style=flat-square&labelColor=0F172A">
 </p>
 
@@ -106,7 +106,7 @@ git clone https://github.com/heikeyangle-code/tavern-next.git ~/.pi/agent/extens
 
 ## 四、工程架构拆解（给开发者看）
 
-全库 **0 第三方运行时依赖**，基于 TypeScript 编写，当前 **88 项自动化测试**与检索基准全绿。
+全库 **0 第三方运行时依赖**，基于 TypeScript 编写，当前 **92 项自动化测试**与检索基准全绿。
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -156,7 +156,7 @@ git clone https://github.com/heikeyangle-code/tavern-next.git ~/.pi/agent/extens
 
 ```bash
 npm run typecheck   # TypeScript 严格类型检查
-npm test            # 运行全部 88 项自动化测试
+npm test            # 运行全部 92 项自动化测试
 npm run bench       # 运行 270K 巨卡检索与隔离基准
 ```
 

@@ -73,6 +73,11 @@ export function classifySceneRegister(state: SessionRpState, recentText = ""): S
     exploration: 0,
   };
 
+  // 0. Elevated sceneTension nudges tactical/intrigue salience
+  if (typeof state.sceneTension === "number" && state.sceneTension >= 7) {
+    scores.tactical_crisis += (state.sceneTension - 6) * 0.6;
+  }
+
   // 1. Archetype priors (gentle, easily overridden by concrete live signals)
   switch (state.archetype) {
     case "mystery":

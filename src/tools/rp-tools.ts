@@ -50,6 +50,7 @@ export interface RpToolRuntime {
   getState(): SessionRpState;
   getCard(): CompiledCard | null;
   getExtraCastCards(): CompiledCard[];
+  getAllActiveLoreEntries?(): CompiledLoreEntry[];
   commitTx(tx: RpTxEntry): void;
   refreshHud(ctx?: any): void;
   getHistoryRecallScope?(): HistoryRecallTurnScope;
@@ -175,9 +176,19 @@ function cloneStagingState(state: SessionRpState): SessionRpState {
 }
 
 function getAllLoreEntries(rt: RpToolRuntime): CompiledLoreEntry[] {
+  if (typeof rt.getAllActiveLoreEntries === "function") {
+    return rt.getAllActiveLoreEntries();
+  }
   const primary = rt.getCard();
   if (!primary) return [];
-  const list: CompiledLoreEntry[] = [...primary.loreBook.entries];
+  const list: CompiledLoreEntry[] = [];
+  const state = rt.getState();
+  if (Array.isArray(state.currentPersona?.loreEntries)) {
+    for (const pe of state.currentPersona.loreEntries) {
+      list.push(pe.scope ? pe : { ...pe, scope: "persona" });
+    }
+  }
+  list.push(...primary.loreBook.entries);
   for (const extra of rt.getExtraCastCards()) {
     list.push(...extra.loreBook.entries);
   }
@@ -327,8 +338,16 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
         }
       }
 
-      if (totalAutoBonus !== 0 && !/[+-]\s*\d+\s*$/.test(expr)) {
-        expr = `${expr}${totalAutoBonus > 0 ? "+" : ""}${totalAutoBonus}`;
+      if (totalAutoBonus !== 0) {
+        const trailMatch = /([+-])\s*(\d+)\s*$/.exec(expr);
+        if (trailMatch) {
+          const existingMod = (trailMatch[1] === "-" ? -1 : 1) * parseInt(trailMatch[2]!, 10);
+          const combined = existingMod + totalAutoBonus;
+          const baseExpr = expr.slice(0, trailMatch.index).trimEnd();
+          expr = combined === 0 ? baseExpr : `${baseExpr}${combined > 0 ? "+" : ""}${combined}`;
+        } else {
+          expr = `${expr}${totalAutoBonus > 0 ? "+" : ""}${totalAutoBonus}`;
+        }
       }
 
       try {
@@ -718,8 +737,21 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
           if (!actorId || !label) continue;
           const condId = `${actorId.toLowerCase()}::${label.toLowerCase()}`;
           if (cond.action === "remove") {
-            if (staging.conditions[condId]) {
-              stageTx({ kind: "condition_remove", id: condId, reason: "tool" }, `condition-${actorId}.${label}`);
+            let targetId: string | undefined = staging.conditions[condId] ? condId : undefined;
+            if (!targetId) {
+              targetId = Object.values(staging.conditions).find(
+                (c) =>
+                  c.actorId.toLowerCase() === actorId.toLowerCase() &&
+                  c.label.toLowerCase() === label.toLowerCase(),
+              )?.id;
+            }
+            if (!targetId) {
+              targetId = Object.values(staging.conditions).find(
+                (c) => c.label.toLowerCase() === label.toLowerCase(),
+              )?.id;
+            }
+            if (targetId) {
+              stageTx({ kind: "condition_remove", id: targetId, reason: "tool" }, `condition-${actorId}.${label}`);
             }
           } else {
             const rem =

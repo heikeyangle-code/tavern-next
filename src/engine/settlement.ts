@@ -89,11 +89,12 @@ export async function runSidecarLightSettlement(options: {
   state: SessionRpState;
   getState?: () => SessionRpState;
   isStale?: () => boolean;
+  commitTx?: (tx: RpTxEntry) => void;
   lastUserText: string;
   lastAssistantText: string;
   registry?: EntityRegistry;
 }): Promise<number> {
-  const { pi, ctx, state, getState, isStale, lastUserText, lastAssistantText, registry } = options;
+  const { pi, ctx, state, getState, isStale, commitTx, lastUserText, lastAssistantText, registry } = options;
   if (!state.active || state.settlementMode !== "sidecar-light") return 0;
   if (!lastAssistantText.trim()) return 0;
 
@@ -300,8 +301,12 @@ export async function runSidecarLightSettlement(options: {
 
     let committed = 0;
     const commit = (tx: RpTxEntry) => {
-      pi.appendEntry(RP_ENTRY_TYPE, tx);
-      applyRpTx(state, tx);
+      if (commitTx) {
+        commitTx(tx);
+      } else {
+        pi.appendEntry(RP_ENTRY_TYPE, tx);
+        applyRpTx(state, tx);
+      }
       committed++;
     };
 
@@ -430,8 +435,21 @@ export async function runSidecarLightSettlement(options: {
       if (!actorId || !label) continue;
       const condId = `${actorId.toLowerCase()}::${label.toLowerCase()}`;
       if (cond.action === "remove") {
-        if (state.conditions[condId]) {
-          commit({ kind: "condition_remove", id: condId, reason: "sidecar" });
+        let targetId: string | undefined = state.conditions[condId] ? condId : undefined;
+        if (!targetId) {
+          targetId = Object.values(state.conditions).find(
+            (c) =>
+              c.actorId.toLowerCase() === actorId.toLowerCase() &&
+              c.label.toLowerCase() === label.toLowerCase(),
+          )?.id;
+        }
+        if (!targetId) {
+          targetId = Object.values(state.conditions).find(
+            (c) => c.label.toLowerCase() === label.toLowerCase(),
+          )?.id;
+        }
+        if (targetId) {
+          commit({ kind: "condition_remove", id: targetId, reason: "sidecar" });
         }
       } else {
         const rem =

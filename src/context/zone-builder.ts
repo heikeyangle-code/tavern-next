@@ -132,13 +132,14 @@ function buildEngineProtocol(
       "`spatial: 空间遮挡说明`",
       "`spread: 事实ID -> NPC`",
       "`belief: A->B: 信念 | 诱因`",
-      "`echo: 选择 -> 后果`",
-      "`promise: A->B: 承诺 | due: TN`",
+      "`echo: 选择 -> 后果` / `echo_done: ID`",
+      "`promise: A->B: 承诺 | due: TN` / `promise_done: ID` / `promise_broken: ID`",
       "`phys: 角色 | outfit=... | pose=...`",
       "`cfsm: 角色.轴 -> 状态`",
       "`bond: A<->B | 立场 | ±N`",
       "`agenda: 角色 | 目标 | 行动 | eta:3` / `agenda_done: 角色`",
-      "`cond: 角色 | 状态 | 3t`",
+      "`cond: 角色 | 状态 | 3t` / `cond_off: 角色 | 状态`",
+      "`tension: 0-10|±N`",
       "`flag: 键=true`",
       "`hook: 伏笔 | 提示` / `hook_done: ID`",
       "`storylet_add: 标题 | 触发剧情` / `storylet_done: ID`",
@@ -399,6 +400,9 @@ export function buildZone1FrozenPrefix(options: {
   if (initialPersona.appearance?.trim()) {
     pLines.push(`Appearance: ${initialPersona.appearance.trim()}`);
   }
+  if (initialPersona.voiceStyle?.trim()) {
+    pLines.push(`Voice Style: ${initialPersona.voiceStyle.trim()}`);
+  }
   if (initialPersona.skills && initialPersona.skills.length > 0) {
     const skillStr = initialPersona.skills
       .map((sk) => `${sk.name}${sk.level ? ` (${sk.level})` : ""}${sk.modifier !== undefined ? ` ${sk.modifier >= 0 ? "+" : ""}${sk.modifier}` : ""}${sk.note ? ` — ${sk.note}` : ""}`)
@@ -427,6 +431,7 @@ export interface Zone3BuildOptions {
   state: SessionRpState;
   preset?: CompiledPreset | null;
   recalledLore: CompiledLoreEntry[];
+  allLoreEntries?: CompiledLoreEntry[];
   recalledCardPassages?: CardKnowledgeRecallResult["passages"];
   recalledMemoryBooks?: MemoryBookEntry[];
   budgetDroppedLore?: Array<{ title: string; tokens?: number }>;
@@ -449,6 +454,7 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
     state,
     preset,
     recalledLore,
+    allLoreEntries,
     recalledCardPassages = [],
     recalledMemoryBooks = [],
     registry,
@@ -471,13 +477,17 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   }
 
   // Include constant lore entries with Zone 3 positions (2=an_top, 3=an_bottom, 4=in_chat/@D)
-  // so ST @D constant entries are never silently dropped!
-  const zone3ConstantLore = card.loreBook.entries.filter((e) => {
+  // across all active tiers (including Persona & Global constant lore) while respecting mutes!
+  const constLorePool = allLoreEntries ?? card.loreBook.entries;
+  const zone3ConstantLore = constLorePool.filter((e) => {
     const effectiveEnabled = state.loreOverrides[e.id] ?? e.enabled;
+    if ((state.workingContextMutes?.[e.id] ?? 0) > 0) return false;
+    const isPersonaOrGlobalConst = e.scope === "persona" || e.scope === "global";
+    const isZone3Pos = e.position === 2 || e.position === 3 || e.position === 4 || isPersonaOrGlobalConst;
     return (
       effectiveEnabled &&
       e.constant &&
-      (e.position === 2 || e.position === 3 || e.position === 4) &&
+      isZone3Pos &&
       e.content.trim().length > 0 &&
       evaluateGate(e.gate, state, registry)
     );
@@ -528,6 +538,7 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   const compactState: Record<string, unknown> = {
     stage: state.era || undefined,
     turn: state.turn,
+    tension: typeof state.sceneTension === "number" ? state.sceneTension : undefined,
     time: state.worldTimeLabel || undefined,
     location: state.location || undefined,
     adjacentRoutes: formatLocalTopology(state) || undefined,
@@ -682,8 +693,11 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   }
   const recentLowForAg = (recentText ?? "").toLowerCase();
   for (const ag of Object.values(state.npcAgendas)) {
-    if (ag.etaTurns === 0 || (ag.actorId.length >= 2 && recentLowForAg.includes(ag.actorId.toLowerCase()))) {
-      dramaBeats.push(`[OFF-SCREEN AGENDA MATURED] ${ag.actorId} has completed "${ag.goal}" (${ag.currentActivity}) — let the ripple surface in-scene!`);
+    if (typeof ag.etaTurns === "number" && ag.etaTurns <= 0) {
+      dramaBeats.push(`[OFF-SCREEN AGENDA MATURED] ${ag.actorId} [DUE/ARRIVING NOW] has completed "${ag.goal}" (${ag.currentActivity}) — let the ripple surface in-scene!`);
+    } else if (ag.actorId.length >= 2 && recentLowForAg.includes(ag.actorId.toLowerCase())) {
+      const etaSuffix = typeof ag.etaTurns === "number" && ag.etaTurns > 0 ? `, ETA ${ag.etaTurns}t` : "";
+      dramaBeats.push(`[OFF-SCREEN AGENDA IN PROGRESS] ${ag.actorId} is pursuing "${ag.goal}" (${ag.currentActivity}${etaSuffix}) — keep their off-screen trajectory consistent.`);
     }
   }
   for (const hook of state.foresights.values()) {
@@ -741,7 +755,7 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
       : source === "foresight" ? 6.5
       : 6.2;
     const idMatch = /id="([^"]+)"/.exec(line);
-    const agMatch = /^\[OFF-SCREEN AGENDA MATURED\]\s+([^\s]+)/.exec(line);
+    const agMatch = /^\[OFF-SCREEN AGENDA (?:MATURED|IN PROGRESS)\]\s+([^\s]+)/.exec(line);
     return {
       id: idMatch?.[1] ?? `beat_${i}`,
       source,
@@ -903,7 +917,9 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
     }
   }
 
-  const activeForesights = selectActiveForesights(state, recentText, 3);
+  const activeForesights = selectActiveForesights(state, recentText, 3, registry).filter(
+    (h) => !salientResult.surfacedForesightIds.has(h.id),
+  );
   if (activeForesights.length > 0) {
     recalledSections.push(
       `## Open Foresights\n${activeForesights.map((h) => `- [${h.id}] ${h.summary}${h.triggerHint ? ` (hint: ${h.triggerHint})` : ""}`).join("\n")}`,
@@ -971,7 +987,9 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   // 3d. Living World: Off-Screen NPC Agendas & NPC<->NPC Pair Bonds (narrator-only awareness)
   const isLivingWorldArchetype =
     state.archetype === "ensemble" || state.archetype === "epic-saga" || state.archetype === "mystery";
-  const agendaList = Object.values(state.npcAgendas).slice(0, 5);
+  const agendaList = Object.values(state.npcAgendas)
+    .filter((ag) => !salientResult.surfacedAgendaActors.has(ag.actorId.toLowerCase()))
+    .slice(0, 5);
   const relevantBonds = Object.values(state.pairBonds)
     .filter(
       (b) =>
@@ -1342,17 +1360,19 @@ export function attachZone3ToMessages(
   hiddenFingerprints?: Set<string>,
 ): PiMessage[] {
   const hasHides = hiddenEntryIds.size > 0 || (hiddenFingerprints?.size ?? 0) > 0;
-  const filtered = hasHides
-    ? messages.filter((m) => {
-        const entryId = typeof m.entryId === "string" ? m.entryId : typeof m.id === "string" ? m.id : null;
-        if (entryId && hiddenEntryIds.has(entryId)) return false;
-        if (hiddenFingerprints && hiddenFingerprints.size > 0) {
-          const fp = computeMessageFingerprint(m);
-          if (hiddenFingerprints.has(fp)) return false;
-        }
-        return true;
-      })
-    : messages.slice();
+  const filtered = messages.filter((m) => {
+    if (m.details && typeof m.details === "object" && (m.details as { readerOnly?: boolean }).readerOnly === true) {
+      return false;
+    }
+    if (!hasHides) return true;
+    const entryId = typeof m.entryId === "string" ? m.entryId : typeof m.id === "string" ? m.id : null;
+    if (entryId && hiddenEntryIds.has(entryId)) return false;
+    if (hiddenFingerprints && hiddenFingerprints.size > 0) {
+      const fp = computeMessageFingerprint(m);
+      if (hiddenFingerprints.has(fp)) return false;
+    }
+    return true;
+  });
 
   if (!zone3Text.trim() || filtered.length === 0) return filtered;
 

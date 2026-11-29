@@ -126,6 +126,7 @@ export function makeDashboardRuntime(rt: RpRuntimeHandle): DashboardRuntime {
     getCard: () => rt.getCard(),
     getExtraCastCards: () => rt.getExtraCastCards(),
     getLastXRay: () => rt.getLastXRay(),
+    getAllActiveLoreEntries: rt.getAllActiveLoreEntries ? () => rt.getAllActiveLoreEntries!() : undefined,
     commitTx: (tx) => rt.commitTx(tx),
     reloadRuntime: (ctx) => rt.reloadRuntime(ctx),
     refreshHud: (ctx) => rt.refreshHud(ctx),

@@ -455,13 +455,17 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     }
     if (!assistantText.trim()) return 0;
     try {
-      const committed = await runSidecarLightSettlement({
+      const sidecarRegistry = activeCard ? buildEntityRegistry({ card: activeCard, extraCastCards, state }) : undefined;
+      const sidecarOpts = {
         pi,
         ctx,
         state,
+        commitTx,
+        registry: sidecarRegistry,
         lastUserText: userText,
         lastAssistantText: assistantText,
-      });
+      };
+      const committed = await runSidecarLightSettlement(sidecarOpts);
       lastSidecarSettledTurn = state.turn;
       const sidecarStatus = (state as SessionRpState & { lastSidecarStatus?: unknown }).lastSidecarStatus;
       if (lastXRay && sidecarStatus !== undefined) {
@@ -481,6 +485,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     getExtraCastCards: () => extraCastCards,
     getPreset: () => activePreset,
     getLastXRay: () => lastXRay,
+    getAllActiveLoreEntries,
     commitTx,
     reloadRuntime,
     refreshHud,
@@ -494,18 +499,20 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
   };
 
   // Register tools (defaultActive: false -> 0 tokens in coding sessions)
-  registerRpTools(pi, {
+  const toolRuntime = {
     getState: () => state,
     getCard: () => activeCard,
     getExtraCastCards: () => extraCastCards,
+    getAllActiveLoreEntries,
     commitTx,
     refreshHud,
     getHistoryRecallScope: () => turnHistoryRecallScope,
     getHistoryRecallCooldowns: () => historyRecallCooldowns,
-    setHistoryRecallCooldowns: (next) => {
+    setHistoryRecallCooldowns: (next: HistoryRecallCooldown[]) => {
       historyRecallCooldowns = next;
     },
-  });
+  };
+  registerRpTools(pi, toolRuntime);
 
   // Register custom editorial TUI message renderers
   registerRpMessageRenderers(pi);
@@ -607,11 +614,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
-    ctx?.ui?.setWorkingMessage?.(undefined);
-    if (rpTitleSet) {
-      ctx?.ui?.setTitle?.("Pi");
-      rpTitleSet = false;
-    }
+    teardownSessionRuntime(ctx);
   });
 
   // Zero-friction inline OOC shorthand: `((...))` or `（（...））` automatically marks OOC turn without advancing story/clock
@@ -639,6 +642,8 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
   pi.on("before_agent_start", (event) => {
     if (!state.active || !activeCard) return;
     turnHistoryRecallScope = createTurnRecallScope();
+    pendingInlineDeltaBlock = null;
+    pendingLoreRuntime = null;
 
     if (typeof event?.prompt === "string") {
       lastUserText = event.prompt;
@@ -689,8 +694,20 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     const messages: PiMessage[] = Array.isArray(event?.messages) ? event.messages : [];
     if (messages.length === 0) return;
 
+    const visibleMessages = messages.filter((m) => {
+      const entryId = typeof m.entryId === "string" ? m.entryId : typeof m.id === "string" ? m.id : "";
+      if (entryId && state.hiddenEntryIds.has(entryId)) return false;
+      const details = m.details as { readerOnly?: boolean } | undefined;
+      if (details?.readerOnly === true) return false;
+      if (state.hiddenFingerprints.size > 0) {
+        const fp = computeMessageFingerprint(m);
+        if (state.hiddenFingerprints.has(fp)) return false;
+      }
+      return true;
+    });
+
     const scanDepth = activeCard.loreBook.scanDepth || 4;
-    const recentText = extractRecentMessagesText(messages, scanDepth);
+    const recentText = extractRecentMessagesText(visibleMessages, scanDepth);
     const allLoreEntries = getAllActiveLoreEntries();
     const registry = buildEntityRegistry({ card: activeCard, extraCastCards, state });
     const embeddingConfig = loadUiPrefs().embeddingConfig;
@@ -708,7 +725,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     let loreSemanticScores: Map<string, number> | undefined;
     let cardSemanticScores: Map<string, number> | undefined;
     if (embeddingConfig?.enabled && recentText.trim()) {
-      const recentQuery = extractRecentMessagesText(messages, 2);
+      const recentQuery = extractRecentMessagesText(visibleMessages, 2);
       const [loreSemHits, cardSemHits] = await Promise.all([
         allLoreEntries.length > 0
           ? rankWithAsyncQueryEmbedding(
@@ -780,39 +797,36 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       consumedOneShots: recall.nextConsumedOneShots,
     };
 
-    // Extract last user & char messages for SillyTavern {{lastUserMessage}} / {{lastCharMessage}}
-    // Recognizes both assistant replies AND `rp:greeting` custom opening messages!
+    // Extract last user & char messages from visible (non-hidden) messages for SillyTavern {{lastUserMessage}} / {{lastCharMessage}}
+    // Recognizes assistant replies, `rp:greeting`, and `rp:rewrite`!
     let lastUserMsg = "";
     let lastCharMsg = "";
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i]!;
+    for (let i = visibleMessages.length - 1; i >= 0; i--) {
+      const m = visibleMessages[i]!;
       if (!lastUserMsg && m.role === "user") lastUserMsg = extractMessageText(m);
-      if (!lastCharMsg && (m.role === "assistant" || m.customType === "rp:greeting")) {
+      if (
+        !lastCharMsg &&
+        (m.role === "assistant" || m.customType === "rp:greeting" || m.customType === "rp:rewrite")
+      ) {
         lastCharMsg = extractMessageText(m);
       }
       if (lastUserMsg && lastCharMsg) break;
     }
 
     // Genuine lexical repetition & world-state stagnation analysis (zero extra LLM cost!)
-    const visibleMessagesForHealth = messages.filter((m) => {
-      const id = typeof m.id === "string" ? m.id : "";
-      if (id && state.hiddenEntryIds.has(id)) return false;
-      const fp = computeMessageFingerprint(m);
-      if (state.hiddenFingerprints.has(fp)) return false;
-      return true;
-    });
     const properNouns = [
       activeCard.identity.name,
       ...(activeCard.identity.aliases ?? []),
       ...extraCastCards.map((c) => c.identity.name),
     ];
-    const narrativeHealth = evaluateNarrativeHealth(state, visibleMessagesForHealth, properNouns);
+    const narrativeHealth = evaluateNarrativeHealth(state, visibleMessages, properNouns);
 
-    const { text: zone3, stats: zone3Stats } = buildZone3TransientTailWithStats({
+    const zone3TailOpts = {
       card: activeCard,
       extraCastCards,
       state,
       preset: activePreset,
+      allLoreEntries,
       recalledLore: recall.selected,
       recalledCardPassages: cardKbRecall.passages,
       recalledMemoryBooks: memBookRecall.chapters,
@@ -822,7 +836,8 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       lastCharMessage: lastCharMsg,
       narrativeHealth,
       registry,
-    });
+    };
+    const { text: zone3, stats: zone3Stats } = buildZone3TransientTailWithStats(zone3TailOpts);
 
     const userPromptRules = activeCard.promptRegexRules ?? [];
     const promptMacroCtx = {
@@ -995,17 +1010,20 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     }
 
     if (api === "anthropic-messages" || api.includes("anthropic") || provider === "anthropic") {
-      if (typeof s.temperature === "number" && Number.isFinite(s.temperature)) {
-        next.temperature = s.temperature;
-        mutated = true;
-      }
-      if (typeof s.topP === "number" && Number.isFinite(s.topP)) {
-        next.top_p = s.topP;
-        mutated = true;
-      }
-      if (typeof s.topK === "number" && Number.isFinite(s.topK) && s.topK > 0) {
-        next.top_k = Math.trunc(s.topK);
-        mutated = true;
+      const anthropicThinking = Boolean(next.thinking);
+      if (!anthropicThinking) {
+        if (typeof s.temperature === "number" && Number.isFinite(s.temperature)) {
+          next.temperature = s.temperature;
+          mutated = true;
+        }
+        if (typeof s.topP === "number" && Number.isFinite(s.topP)) {
+          next.top_p = s.topP;
+          mutated = true;
+        }
+        if (typeof s.topK === "number" && Number.isFinite(s.topK) && s.topK > 0) {
+          next.top_k = Math.trunc(s.topK);
+          mutated = true;
+        }
       }
       if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
         next.max_tokens = safeMaxTokens(s.maxTokens);
@@ -1015,13 +1033,15 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     }
 
     if (api === "openai-responses") {
-      if (typeof s.temperature === "number" && Number.isFinite(s.temperature)) {
-        next.temperature = s.temperature;
-        mutated = true;
-      }
-      if (typeof s.topP === "number" && Number.isFinite(s.topP)) {
-        next.top_p = s.topP;
-        mutated = true;
+      if (!isThinkingModel) {
+        if (typeof s.temperature === "number" && Number.isFinite(s.temperature)) {
+          next.temperature = s.temperature;
+          mutated = true;
+        }
+        if (typeof s.topP === "number" && Number.isFinite(s.topP)) {
+          next.top_p = s.topP;
+          mutated = true;
+        }
       }
       if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
         next.max_output_tokens = safeMaxTokens(s.maxTokens);
@@ -1030,13 +1050,16 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       return mutated ? next : undefined;
     }
 
-    if (typeof s.temperature === "number" && Number.isFinite(s.temperature)) {
-      next.temperature = s.temperature;
-      mutated = true;
-    }
-    if (typeof s.topP === "number" && Number.isFinite(s.topP)) {
-      next.top_p = s.topP;
-      mutated = true;
+    const isOpenAiReasoning = Boolean(next.reasoning_effort) || /^(?:o1|o3|o4|gpt-5)/i.test(modelId);
+    if (!isOpenAiReasoning) {
+      if (typeof s.temperature === "number" && Number.isFinite(s.temperature)) {
+        next.temperature = s.temperature;
+        mutated = true;
+      }
+      if (typeof s.topP === "number" && Number.isFinite(s.topP)) {
+        next.top_p = s.topP;
+        mutated = true;
+      }
     }
     if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
       next.max_tokens = safeMaxTokens(s.maxTokens);
@@ -1109,6 +1132,14 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       msg?.stopReason === "error" ||
       msg?.stopReason === "aborted";
 
+    if (isErrorOrAborted) {
+      pendingInlineDeltaBlock = null;
+      pendingLoreRuntime = null;
+      isOocTurn = false;
+      renderRpHud(ctx, state, activeCard, lastXRay);
+      return;
+    }
+
     if (msg) {
       lastAssistantText = extractMessageText(msg);
       // Auto-recover from DeepSeek V4 DSML / malformed `<rp_state_patch">` OR reasoning-only/empty stop without burning a turn!
@@ -1162,6 +1193,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
           );
           return;
         }
+        pendingInlineDeltaBlock = null;
         pendingLoreRuntime = null;
         isOocTurn = false;
         renderRpHud(ctx, state, activeCard, lastXRay);
@@ -1201,7 +1233,8 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
           hideIds.push(e.id);
           const content = (e as { content?: PiMessage["content"] }).content;
           if (content !== undefined) {
-            hideFps.push(computeMessageFingerprint({ role: "custom", content }));
+            const ts = typeof e.timestamp === "number" ? e.timestamp : undefined;
+            hideFps.push(computeMessageFingerprint({ role: "custom", content, timestamp: ts }));
           }
           break;
         }
@@ -1270,15 +1303,19 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     lastSidecarSettledTurn = state.turn;
     const startEpoch = runtimeEpoch;
     try {
-      const committed = await runSidecarLightSettlement({
+      const sidecarRegistry = activeCard ? buildEntityRegistry({ card: activeCard, extraCastCards, state }) : undefined;
+      const sidecarOpts = {
         pi,
         ctx,
         state,
+        commitTx,
+        registry: sidecarRegistry,
         getState: () => state,
         isStale: () => runtimeEpoch !== startEpoch,
         lastUserText,
         lastAssistantText,
-      });
+      };
+      const committed = await runSidecarLightSettlement(sidecarOpts);
       if (runtimeEpoch !== startEpoch) return;
       const sidecarStatus = (state as SessionRpState & { lastSidecarStatus?: unknown }).lastSidecarStatus;
       if (lastXRay && sidecarStatus !== undefined) {
@@ -1300,18 +1337,25 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
   pi.on("agent_end", async (_event, ctx) => {
     ctx?.ui?.setWorkingMessage?.(undefined);
     isOocTurn = false; // Safe recovery if turn was aborted before turn_end
+    pendingInlineDeltaBlock = null;
+    pendingLoreRuntime = null;
   });
 
   // EverMemOS Semantic MemScene Compaction — 100% Official Pi SDK async CompactionResult contract
   // Stashes the consolidated MemScene draft here and commits it in `session_compact` once compaction succeeds!
   pi.on("session_before_compact", async (event, ctx) => {
     if (!state.active) return;
+    const startEpoch = runtimeEpoch;
     const prep = (event?.preparation ?? {}) as Partial<PiCompactionPreparation>;
     const summary = await buildSemanticMemSceneCompaction(ctx, state, {
       messagesToSummarize: prep.messagesToSummarize,
       previousSummary: prep.previousSummary,
       signal: event?.signal,
     });
+    if (runtimeEpoch !== startEpoch || !state.active) {
+      pendingCompactionBookEntry = null;
+      return;
+    }
 
     // Prepare EverMemOS MemScene draft to commit on `session_compact` with a non-colliding ID
     pendingCompactionBookEntry = null;
