@@ -692,10 +692,23 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
 
   // 3. Recalled Lore + Memory Books + Bi-Temporal Facts (with Epistemic Blind Spots) + RoleMemo DualMem Beliefs + Foresights
   const recalledSections: string[] = [];
+  const pinnedIds = new Set<string>();
+  const activePins = (state.workingContextPins ?? []).filter((p) => p.remainingTurns > 0 && p.text.trim());
+  if (activePins.length > 0) {
+    const pinText = activePins
+      .map((p) => {
+        pinnedIds.add(p.id);
+        const body = evaluateMacros(p.text, macroCtx).trim();
+        return `[置顶 · ${p.title} | 剩${p.remainingTurns}轮] ${body}`;
+      })
+      .join("\n\n");
+    recalledSections.push(`## Player-Pinned Working Context (Explicitly Focused for This Turn)\n${pinText}`);
+  }
 
-  if (normalRecalledLore.length > 0) {
+  const dedupedLore = normalRecalledLore.filter((e) => !pinnedIds.has(e.id));
+  if (dedupedLore.length > 0) {
     const wiFmt = preset?.utilityPrompts.wiFormat;
-    const loreText = normalRecalledLore
+    const loreText = dedupedLore
       .map((e) => {
         const rawBody = evaluateMacros(e.content, macroCtx).trim();
         const body = applyPromptRegexRules(rawBody, card.promptRegexRules, 5, macroCtx);
@@ -710,8 +723,9 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
     if (loreText) recalledSections.push(`## World Lore\n${loreText}`);
   }
 
-  if (recalledCardPassages.length > 0) {
-    const cardText = recalledCardPassages
+  const dedupedPassages = recalledCardPassages.filter((p) => !pinnedIds.has(p.id));
+  if (dedupedPassages.length > 0) {
+    const cardText = dedupedPassages
       .map((p) => `[卡体原文 · ${p.chapterPath}] ${evaluateMacros(p.text, macroCtx).trim()}`)
       .join("\n\n");
     if (cardText) recalledSections.push(`## Card Knowledge Passages (Verbatim Evidence)\n${cardText}`);
@@ -1095,6 +1109,14 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   if (state.innerMonologue) {
     pushSection(
       `<rp_monologue_cue>\nBefore the visible narrative prose, briefly include 1-2 intimate sentences of the focal character's unspoken inner monologue wrapped in <thought>...</thought>. Keep it deeply in-character and never leak out-of-world meta commentary.\n</rp_monologue_cue>`,
+      1,
+    );
+  }
+
+  // 4c. Optional End-of-Turn Immersive CYOA Choices (default OFF; zero Zone 1 KV-Cache mutation)
+  if (state.cyoaChoices) {
+    pushSection(
+      `<rp_cyoa_cue>\nAt the very end of your visible narrative prose (and BEFORE [[RP_DELTA]], if used), append a compact action-options block headed by \`---\` and \`**行动选项**\` with 3–4 meaningfully distinct, grounded in-character choices the player could take next (numbered \`1.\`–\`4.\`).\n- Ensure each option reflects a genuinely different stance or risk/reward trade-off (e.g., direct/bold, observant/investigative, social/persuasive, cautious/unconventional) grounded in the current scene's physical affordances and NPCs — avoid homogenized or redundant safe options.\n- Keep each option concise (1 short line in the player's language) and preserve full player agency (these are optional prompts; the player remains free to type any custom action).\n</rp_cyoa_cue>`,
       1,
     );
   }

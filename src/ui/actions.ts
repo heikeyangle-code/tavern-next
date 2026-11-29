@@ -3005,85 +3005,298 @@ function executeQuickReply(rt: RpRuntimeHandle, ctx: PiExtensionContext, item: Q
   }
 }
 
-/** Live Context X-Ray Inspector (`/rp xray` & `Alt+X`): displays Zone 1/2/3 budget, KV-Cache hash, and exact lore/memory recall traces. */
+/** Live Context X-Ray & Steerable Working Context (`/rp xray` & `Alt+X`): inspect recall traces, mute noisy hits, or temp-pin lore/chapters (1–3 turns) without breaking Zone 1 KV-Cache. */
 export async function actionXRay(rt: RpRuntimeHandle, ctx: PiExtensionContext): Promise<void> {
-  const state = rt.getState();
   const card = rt.getCard();
-  if (!state.active || !card) {
+  if (!rt.getState().active || !card) {
     ctx.ui.notify("当前会话未开启 RP 模式。", "warning");
     return;
   }
 
-  const xray = rt.getLastXRay();
-  if (!xray) {
-    ctx.ui.notify("尚未捕获上下文快照，发送一轮对话后即可查看完整 X-Ray 透视。", "info");
-    return;
-  }
-
-  const totalTokens = xray.zone1Tokens + xray.zone2Tokens + xray.zone3Tokens;
-  const kvReasonMap: Record<string, string> = {
-    prefix_hit: "✅ 前缀缓存命中",
-    first_turn: "🆕 首轮建立缓存",
-    tools_changed: "⚠ 工具列表变更导致刷新",
-    zone1_changed: "⚠ 常驻设定变更导致刷新",
-    history_mutated: "⚠ 对话历史变更（隐藏/压缩/回溯）",
-  };
-  const kvReason = kvReasonMap[xray.cacheInvalidationReason ?? ""] ?? "已监控";
-  const repPct = Math.round((xray.repetitionScore ?? 0) * 100);
-  const stagTurns = xray.stagnantTurns ?? 0;
-
-  const lines: string[] = [
-    `缓存状态: ${kvReason}  │  连续命中 ×${xray.cacheHitStreak}`,
-    `Token 分布: 常驻设定 ~${xray.zone1Tokens}t · 对话历史 ~${xray.zone2Tokens}t · 动态上下文 ~${xray.zone3Tokens}t · 总计 ~${totalTokens}t`,
-    `世界书预算: ${xray.loreTokens}/${xray.loreBudget}t  │  已隐藏楼层: ${xray.hiddenFloorCount} 楼`,
-    `叙事健康度: 复读重叠率 ${repPct}%${repPct >= 42 ? " (⚠触发去重)" : " (正常)"}  │  距上次世界推进 ${stagTurns} 轮${stagTurns >= 4 ? " (⚠停滞)" : ""}`,
-    `记忆与隔离: 有效事实 ${xray.activeFactCount} 条 · 认知盲区保护 ${xray.blindSpotCount} 处 · 激活剧情卡 ${xray.activeStoryletTitles.length} 张`,
+  const allLore = [
+    ...card.loreBook.entries,
+    ...rt.getExtraCastCards().flatMap((c) => c.loreBook.entries),
   ];
+  const loreById = new Map(allLore.map((e) => [e.id, e]));
+  const passagesById = new Map((card.knowledgeIndex?.passages ?? []).map((p) => [p.id, p]));
 
-  if (xray.aliasExpansions && xray.aliasExpansions.length > 0) {
-    lines.push(`别名与指代展开: ${xray.aliasExpansions.slice(0, 8).join(" · ")}`);
-  }
-  if (xray.activeStoryletTitles.length > 0) {
-    lines.push(`触发剧情卡: ${xray.activeStoryletTitles.join("、")}`);
-  }
-
-  if (xray.recalled.length > 0) {
-    lines.push("", `【本轮召回条目 (${xray.recalled.length})】`);
-    for (const r of xray.recalled) {
-      const src = r.source === "memory_book" ? "记忆书" : r.source === "card_knowledge" ? "卡体知识" : "世界书";
-      const key = r.matchedKey ? ` 命中="${r.matchedKey}"` : "";
-      lines.push(`· [${src}/${r.reason}] ${r.title}${key} (分:${r.score} · ~${r.tokens}t)`);
+  const emitXRayCard = (): void => {
+    const xray = rt.getLastXRay();
+    const state = rt.getState();
+    if (!xray) {
+      ctx.ui.notify("尚未捕获上下文快照，发送一轮对话后即可查看完整 X-Ray 透视。", "info");
+      return;
     }
-  } else {
-    lines.push("", "【本轮召回条目】无动态召回（仅常驻设定生效）");
-  }
+    const totalTokens = xray.zone1Tokens + xray.zone2Tokens + xray.zone3Tokens;
+    const kvReasonMap: Record<string, string> = {
+      prefix_hit: "✅ 前缀缓存命中",
+      first_turn: "🆕 首轮建立缓存",
+      tools_changed: "⚠ 工具列表变更导致刷新",
+      zone1_changed: "⚠ 常驻设定变更导致刷新",
+      history_mutated: "⚠ 对话历史变更（隐藏/压缩/回溯）",
+    };
+    const kvReason = kvReasonMap[xray.cacheInvalidationReason ?? ""] ?? "已监控";
+    const repPct = Math.round((xray.repetitionScore ?? 0) * 100);
+    const stagTurns = xray.stagnantTurns ?? 0;
 
-  if (xray.gatedOut.length > 0) {
-    lines.push("", `【防剧透门禁拦截 (${xray.gatedOut.length})】${xray.gatedOut.slice(0, 6).map((g) => g.title).join("、")}`);
-  }
-  if (xray.budgetDropped.length > 0) {
-    lines.push(
-      "",
-      `【超出预算裁切 (${xray.budgetDropped.length})】${xray.budgetDropped
-        .slice(0, 5)
-        .map((d) => `${d.title}(${d.tokens}t)`)
-        .join("、")}`,
-    );
-  }
+    const lines: string[] = [
+      `缓存状态: ${kvReason}  │  连续命中 ×${xray.cacheHitStreak}`,
+      `Token 分布: 常驻设定 ~${xray.zone1Tokens}t · 对话历史 ~${xray.zone2Tokens}t · 动态上下文 ~${xray.zone3Tokens}t · 总计 ~${totalTokens}t`,
+      `世界书预算: ${xray.loreTokens}/${xray.loreBudget}t  │  已隐藏楼层: ${xray.hiddenFloorCount} 楼`,
+      `叙事健康度: 复读重叠率 ${repPct}%${repPct >= 42 ? " (⚠触发去重)" : " (正常)"}  │  距上次世界推进 ${stagTurns} 轮${stagTurns >= 4 ? " (⚠停滞)" : ""}`,
+      `记忆与隔离: 有效事实 ${xray.activeFactCount} 条 · 认知盲区保护 ${xray.blindSpotCount} 处 · 激活剧情卡 ${xray.activeStoryletTitles.length} 张`,
+    ];
 
-  rt.pi.sendMessage(
-    {
-      customType: "rp:event",
-      content: lines.join("\n"),
-      display: true,
-      details: {
-        kind: "xray",
-        title: `${card.identity.name} · 上下文透视`,
-        subtitle: `T${xray.turn} · ~${totalTokens}t`,
+    const pins = state.workingContextPins ?? [];
+    const mutes = Object.entries(state.workingContextMutes ?? {}).filter(([, t]) => t > 0);
+    if (pins.length > 0 || mutes.length > 0) {
+      lines.push(`工作上下文调控: 临时置顶 ${pins.length} 条 · 静音屏蔽 ${mutes.length} 条`);
+    }
+    if (xray.aliasExpansions && xray.aliasExpansions.length > 0) {
+      lines.push(`别名与指代展开: ${xray.aliasExpansions.slice(0, 8).join(" · ")}`);
+    }
+    if (xray.activeStoryletTitles.length > 0) {
+      lines.push(`触发剧情卡: ${xray.activeStoryletTitles.join("、")}`);
+    }
+
+    if (xray.recalled.length > 0) {
+      lines.push("", `【本轮召回条目 (${xray.recalled.length})】`);
+      for (const r of xray.recalled) {
+        const src = r.source === "memory_book" ? "记忆书" : r.source === "card_knowledge" ? "卡体知识" : "世界书";
+        const key = r.matchedKey ? ` 命中="${r.matchedKey}"` : "";
+        lines.push(`· [${src}/${r.reason}] ${r.title}${key} (分:${r.score} · ~${r.tokens}t)`);
+      }
+    } else {
+      lines.push("", "【本轮召回条目】无动态召回（仅常驻设定生效）");
+    }
+
+    if (xray.gatedOut.length > 0) {
+      lines.push("", `【防剧透门禁拦截 (${xray.gatedOut.length})】${xray.gatedOut.slice(0, 6).map((g) => g.title).join("、")}`);
+    }
+    if (xray.budgetDropped.length > 0) {
+      lines.push(
+        "",
+        `【超出预算裁切 (${xray.budgetDropped.length})】${xray.budgetDropped
+          .slice(0, 5)
+          .map((d) => `${d.title}(${d.tokens}t)`)
+          .join("、")}`,
+      );
+    }
+
+    rt.pi.sendMessage(
+      {
+        customType: "rp:event",
+        content: lines.join("\n"),
+        display: true,
+        details: {
+          kind: "xray",
+          title: `${card.identity.name} · 上下文透视`,
+          subtitle: `T${xray.turn} · ~${totalTokens}t`,
+        },
       },
-    },
-    { triggerTurn: false },
-  );
+      { triggerTurn: false },
+    );
+  };
+
+  while (true) {
+    const state = rt.getState();
+    const xray = rt.getLastXRay();
+    const pins = state.workingContextPins ?? [];
+    const mutes = Object.entries(state.workingContextMutes ?? {}).filter(([, t]) => t > 0);
+    const totalTokens = xray ? xray.zone1Tokens + xray.zone2Tokens + xray.zone3Tokens : 0;
+    const header = xray
+      ? `🔍 工作上下文透视 · T${xray.turn} (~${totalTokens}t · 置顶 ${pins.length} · 屏蔽 ${mutes.length})`
+      : `🔍 工作上下文调控（置顶 ${pins.length} · 屏蔽 ${mutes.length}）`;
+
+    const options: string[] = [
+      ...(xray ? ["📋 输出完整 X-Ray 透视卡片到对话流"] : []),
+      "+ 📌 临时置顶一条设定/章节（1–3 轮生效，不破坏缓存）",
+      ...pins.map((p, i) => `📌 #${i + 1} [剩${p.remainingTurns}轮] ${p.title}`),
+      ...(xray
+        ? xray.recalled
+            .filter((r) => r.source === "lore" || r.source === "card_knowledge")
+            .slice(0, 12)
+            .map((r, i) => {
+              const src = r.source === "card_knowledge" ? "卡体" : "世界书";
+              return `🔎 #${i + 1} [${src}] ${r.title} (~${r.tokens}t)`;
+            })
+        : []),
+      ...mutes.map(([id, rem], i) => {
+        const label = loreById.get(id)?.title ?? passagesById.get(id)?.chapterPath ?? id;
+        const dur = rem >= 999_000 ? "本局" : `剩${rem}轮`;
+        return `🔇 #${i + 1} [已屏蔽·${dur}] ${label}`;
+      }),
+      ...(pins.length > 0 || mutes.length > 0 ? ["🧹 清除全部临时置顶与屏蔽"] : []),
+      "← 关闭",
+    ];
+
+    const pick = await ctx.ui.select(header, options);
+    if (!pick || pick.startsWith("←")) return;
+
+    if (pick.startsWith("📋")) {
+      emitXRayCard();
+      return;
+    }
+
+    if (pick.startsWith("+ 📌")) {
+      const srcPick = await ctx.ui.select("选择要临时置顶的来源（下一轮必进动态上下文）", [
+        `📚 世界书条目（${allLore.length} 条）`,
+        ...(card.knowledgeIndex && card.knowledgeIndex.chapters.length > 0
+          ? [`📖 卡体知识章节（${card.knowledgeIndex.chapters.length} 章）`]
+          : []),
+        "✏️ 手写临时焦点备忘（1–3 轮）",
+        "← 返回",
+      ]);
+      if (!srcPick || srcPick.startsWith("←")) continue;
+
+      let pinId = "";
+      let pinTitle = "";
+      let pinText = "";
+      let pinSource: "lore" | "card_knowledge" | "custom" = "custom";
+
+      if (srcPick.startsWith("📚")) {
+        if (allLore.length === 0) {
+          ctx.ui.notify("当前角色卡没有世界书条目。", "info");
+          continue;
+        }
+        const kw = (await ctx.ui.input("筛选世界书标题关键词（留空显示前 20 条）", ""))?.trim().toLowerCase();
+        if (kw === undefined) continue;
+        const matched = allLore
+          .filter((e) => !kw || e.title.toLowerCase().includes(kw) || e.keys.some((k) => k.toLowerCase().includes(kw)))
+          .slice(0, 20);
+        if (matched.length === 0) {
+          ctx.ui.notify("未匹配到世界书条目。", "info");
+          continue;
+        }
+        const epick = await ctx.ui.select(
+          "选择要临时置顶的世界书条目",
+          [...matched.map((e, i) => `#${i + 1} ${e.title}`), "← 返回"],
+        );
+        if (!epick || epick.startsWith("←")) continue;
+        const idx = Number(/^#(\d+)/.exec(epick)?.[1]) - 1;
+        const entry = matched[idx];
+        if (!entry) continue;
+        pinId = entry.id;
+        pinTitle = entry.title;
+        pinText = entry.content;
+        pinSource = "lore";
+      } else if (srcPick.startsWith("📖") && card.knowledgeIndex) {
+        const chapters = card.knowledgeIndex.chapters.slice(0, 30);
+        const cpick = await ctx.ui.select(
+          "选择要临时置顶的卡体章节",
+          [...chapters.map((c, i) => `#${i + 1} ${c.path} (~${c.tokens}t)`), "← 返回"],
+        );
+        if (!cpick || cpick.startsWith("←")) continue;
+        const idx = Number(/^#(\d+)/.exec(cpick)?.[1]) - 1;
+        const ch = chapters[idx];
+        if (!ch) continue;
+        const chPassages = card.knowledgeIndex.passages.filter((p) => p.chapterId === ch.id);
+        const combined = chPassages.map((p) => p.text).join("\n").slice(0, 2200);
+        pinId = chPassages[0]?.id ?? ch.id;
+        pinTitle = ch.path;
+        pinText = combined || ch.excerpt;
+        pinSource = "card_knowledge";
+      } else {
+        const title = (await ctx.ui.input("临时焦点标题（如：密室机关细节）", ""))?.trim();
+        if (!title) continue;
+        const text = (await ctx.ui.input("希望 AI 接下来务必牢记的内容", ""))?.trim();
+        if (!text) continue;
+        pinId = `pin_${Date.now().toString(36)}`;
+        pinTitle = title;
+        pinText = text;
+        pinSource = "custom";
+      }
+
+      const ttlPick = await ctx.ui.select(`置顶「${pinTitle}」生效几轮？（到期自动卸载，防膨胀）`, [
+        "1 轮（仅下一轮）",
+        "2 轮",
+        "3 轮（推荐）",
+        "← 取消",
+      ]);
+      if (!ttlPick || ttlPick.startsWith("←")) continue;
+      const turns = ttlPick.startsWith("1") ? 1 : ttlPick.startsWith("2") ? 2 : 3;
+      rt.commitTx({
+        kind: "working_context_pin",
+        pin: { id: pinId, source: pinSource, title: pinTitle, text: pinText, remainingTurns: turns },
+      });
+      ctx.ui.notify(`📌 已临时置顶「${pinTitle}」（生效 ${turns} 轮，到期自动撤出）。`, "info");
+      continue;
+    }
+
+    if (pick.startsWith("🧹")) {
+      rt.commitTx({ kind: "working_context_clear" });
+      ctx.ui.notify("已清除全部临时置顶与屏蔽。", "info");
+      continue;
+    }
+
+    if (pick.startsWith("📌 #")) {
+      const idx = Number(/^📌 #(\d+)/.exec(pick)?.[1]) - 1;
+      const pin = pins[idx];
+      if (!pin) continue;
+      const unpin = await ctx.ui.confirm("取消置顶", `取消临时置顶「${pin.title}」？`);
+      if (unpin) {
+        rt.commitTx({ kind: "working_context_unpin", id: pin.id });
+        ctx.ui.notify(`已取消置顶「${pin.title}」。`, "info");
+      }
+      continue;
+    }
+
+    if (pick.startsWith("🔎 #") && xray) {
+      const idx = Number(/^🔎 #(\d+)/.exec(pick)?.[1]) - 1;
+      const recallItems = xray.recalled.filter((r) => r.source === "lore" || r.source === "card_knowledge").slice(0, 12);
+      const item = recallItems[idx];
+      if (!item) continue;
+      const act = await ctx.ui.select(`调控召回条目：${item.title}`, [
+        "🔇 屏蔽 1 轮（下一轮不再召回此条目）",
+        "🚫 本局屏蔽（本会话不再自动召回）",
+        "📌 临时置顶 3 轮（接下来 3 轮必进上下文）",
+        "← 返回",
+      ]);
+      if (!act || act.startsWith("←")) continue;
+      if (act.startsWith("🔇")) {
+        rt.commitTx({ kind: "working_context_mute", id: item.id, title: item.title, turns: 1 });
+        ctx.ui.notify(`🔇 已屏蔽「${item.title}」1 轮。`, "info");
+      } else if (act.startsWith("🚫")) {
+        rt.commitTx({ kind: "working_context_mute", id: item.id, title: item.title, turns: 999_999 });
+        ctx.ui.notify(`🚫 已在本局屏蔽「${item.title}」。`, "info");
+      } else if (act.startsWith("📌")) {
+        const text =
+          item.source === "card_knowledge"
+            ? (passagesById.get(item.id)?.text ?? "")
+            : (loreById.get(item.id)?.content ?? "");
+        if (!text) {
+          ctx.ui.notify("未找到该条目正文，无法置顶。", "warning");
+          continue;
+        }
+        rt.commitTx({
+          kind: "working_context_pin",
+          pin: {
+            id: item.id,
+            source: item.source === "card_knowledge" ? "card_knowledge" : "lore",
+            title: item.title,
+            text,
+            remainingTurns: 3,
+          },
+        });
+        ctx.ui.notify(`📌 已置顶「${item.title}」3 轮。`, "info");
+      }
+      continue;
+    }
+
+    if (pick.startsWith("🔇 #")) {
+      const idx = Number(/^🔇 #(\d+)/.exec(pick)?.[1]) - 1;
+      const entry = mutes[idx];
+      if (!entry) continue;
+      const [id] = entry;
+      const label = loreById.get(id)?.title ?? passagesById.get(id)?.chapterPath ?? id;
+      const restore = await ctx.ui.confirm("恢复召回", `取消屏蔽「${label}」，恢复自动召回？`);
+      if (restore) {
+        rt.commitTx({ kind: "working_context_mute", id, turns: 0 });
+        ctx.ui.notify(`已恢复「${label}」的自动召回。`, "info");
+      }
+      continue;
+    }
+  }
 }
 
 /** Reversible State Audit Log & 1-Click Undo (`/rp undo`). */

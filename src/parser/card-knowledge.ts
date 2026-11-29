@@ -430,8 +430,9 @@ export function recallCardKnowledge(options: {
   tokenBudget: number;
   maxPassages?: number;
   isManual?: boolean;
+  mutedIds?: Record<string, number>;
 }): CardKnowledgeRecallResult {
-  const { knowledgeIndex, queryText, registry, tokenBudget, maxPassages = 6, isManual = false } = options;
+  const { knowledgeIndex, queryText, registry, tokenBudget, maxPassages = 6, isManual = false, mutedIds } = options;
   if (!knowledgeIndex || knowledgeIndex.passages.length === 0 || tokenBudget <= 0) {
     return { passages: [], traces: [], usedTokens: 0 };
   }
@@ -461,6 +462,7 @@ export function recallCardKnowledge(options: {
   const qLower = effectiveQuery.toLowerCase();
   for (let i = 0; i < knowledgeIndex.passages.length; i++) {
     const p = knowledgeIndex.passages[i]!;
+    if (!isManual && mutedIds && (mutedIds[p.id] ?? 0) > 0) continue;
     const bScore = rawBm25[i] ?? 0;
 
     // Entity / alias match score

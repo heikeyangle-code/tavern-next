@@ -401,6 +401,7 @@ export function recallLoreWithGraphPpr(options: {
     }
     if (!isManual && state.loreConsumedOneShots.has(e.id)) return false;
     if (!isManual && (state.loreCooldown[e.id] ?? 0) > 0) return false;
+    if (!isManual && (state.workingContextMutes?.[e.id] ?? 0) > 0) return false;
     return true;
   });
 

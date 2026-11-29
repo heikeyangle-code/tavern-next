@@ -322,3 +322,131 @@ test("v7-5: Character directives (CFSM ladder + single-state + delete), item aff
   assert.ok(z3.text.includes("旧铜钥匙×1（能打开德州旧闸底部的青石暗格）"), "item affordance note rendered");
   assert.ok(z3.text.includes("三日内找回失落的盐引账本"), "fresh/oral commitment must trigger immediately without 3-turn lock");
 });
+
+test("v7-6: Steerable Working Context (mute/pin + auto-eviction) & Optional CYOA choices preserve Zone 1 KV-Cache", () => {
+  const filler = "运河沿岸自临清至沧州七十二处水闸，南来北往粮船商旅云集，地方州县与帮派暗中牵制。\n";
+  const parts: string[] = [
+    "# 第一卷：总纲\n主角：沈青璃。核心铁律：持「玄铁鱼符」可免三关，药箱暗格藏有旧闸密钥。\n",
+  ];
+  for (let ch = 2; ch <= 10; ch++) {
+    let sec = `\n# 第${ch}卷：行省志（卷${ch}）\n`;
+    for (let i = 0; i < 620; i++) sec += filler;
+    parts.push(sec);
+  }
+  const card = compileCharacterCard(
+    {
+      spec: "chara_card_v3",
+      spec_version: "3.0",
+      data: {
+        name: "沈青璃",
+        description: parts.join("\n"),
+        personality: "外冷内热",
+        scenario: "德州北门",
+        first_mes: "细雨落下。",
+      },
+    },
+    "v3",
+  );
+  const loreBook = compileLoreBook({
+    entries: [
+      {
+        uid: 1,
+        comment: "玄铁鱼符",
+        key: ["玄铁鱼符"],
+        content: "玄铁鱼符是旧盐运使私铸的秘令。",
+        enabled: true,
+      },
+    ],
+  });
+  const loreId = loreBook.entries[0]!.id;
+
+  const state = createInitialRpState();
+  state.active = true;
+  state.turn = 2;
+
+  // Baseline Zone 1 frozen prefix
+  const z1Before = buildZone1FrozenPrefix({ card, initialPersona: state.currentPersona });
+
+  // 1. Mute excludes both recalled lore AND recalled card knowledge passage, and auto-evicts after TTL
+  const baseRecall = recallLoreWithGraphPpr({
+    entries: loreBook.entries,
+    state,
+    recentText: "我们必须查清玄铁鱼符的下落。",
+    defaultScanDepth: 4,
+    tokenBudget: 2000,
+  });
+  assert.equal(baseRecall.selected.length, 1, "baseline lore should recall");
+
+  const kbBase = recallCardKnowledge({
+    knowledgeIndex: card.knowledgeIndex,
+    queryText: "沈青璃 玄铁鱼符 药箱",
+    tokenBudget: 2000,
+    maxPassages: 4,
+  });
+  assert.ok(kbBase.passages.length > 0, "baseline card knowledge should recall");
+  const mutedPassageId = kbBase.passages[0]!.id;
+
+  applyRpTx(state, { kind: "working_context_mute", id: loreId, turns: 1 });
+  applyRpTx(state, { kind: "working_context_mute", id: mutedPassageId, turns: 1 });
+
+  const mutedLore = recallLoreWithGraphPpr({
+    entries: loreBook.entries,
+    state,
+    recentText: "我们必须查清玄铁鱼符的下落。",
+    defaultScanDepth: 4,
+    tokenBudget: 2000,
+  });
+  assert.equal(mutedLore.selected.length, 0, "muted lore entry must be excluded from recall");
+
+  const mutedKb = recallCardKnowledge({
+    knowledgeIndex: card.knowledgeIndex,
+    queryText: "沈青璃 玄铁鱼符 药箱",
+    tokenBudget: 2000,
+    maxPassages: 4,
+    mutedIds: state.workingContextMutes,
+  });
+  assert.ok(!mutedKb.passages.some((p) => p.id === mutedPassageId), "muted card passage must be excluded");
+
+  // 2. Pin injects into Zone 3 with dedup & auto-evicts after remainingTurns
+  applyRpTx(state, {
+    kind: "working_context_pin",
+    pin: {
+      id: "pin_focus_1",
+      source: "custom",
+      title: "旧闸暗门",
+      text: "旧闸北壁第三块青砖后藏有通往盐仓的暗道。",
+      remainingTurns: 2,
+    },
+  });
+  const z3Pinned = buildZone3TransientTailWithStats({
+    card,
+    state,
+    recalledLore: [],
+    recentText: "检查旧闸",
+  }).text;
+  assert.ok(z3Pinned.includes("Player-Pinned Working Context"), "Zone 3 must include pinned section");
+  assert.ok(z3Pinned.includes("旧闸北壁第三块青砖"), "Zone 3 must include pinned text");
+  assert.ok(!z3Pinned.includes("<rp_cyoa_cue>"), "CYOA must be OFF by default (zero extra tokens)");
+
+  // Tick 1 turn: 1-turn mutes auto-evict, 2-turn pin drops to 1 remaining
+  applyRpTx(state, { kind: "clock_tick", beatDelta: 1 });
+  assert.equal(state.workingContextMutes?.[loreId], undefined, "1-turn mute must auto-evict after 1 tick");
+  assert.equal(state.workingContextPins?.[0]?.remainingTurns, 1, "2-turn pin must tick down to 1");
+
+  // Tick 2nd turn: pin auto-evicts completely
+  applyRpTx(state, { kind: "clock_tick", beatDelta: 1 });
+  assert.equal(state.workingContextPins?.length, 0, "pin must auto-evict when TTL reaches 0");
+
+  // 3. CYOA toggle ON emits <rp_cyoa_cue> in Zone 3 without mutating Zone 1 KV-Cache
+  applyRpTx(state, { kind: "config_patch", cyoaChoices: true });
+  const z3Cyoa = buildZone3TransientTailWithStats({
+    card,
+    state,
+    recalledLore: [],
+    recentText: "夜色渐深",
+  }).text;
+  assert.ok(z3Cyoa.includes("<rp_cyoa_cue>") && z3Cyoa.includes("行动选项"), "CYOA cue must appear when enabled");
+
+  const z1After = buildZone1FrozenPrefix({ card, initialPersona: state.currentPersona });
+  assert.equal(z1After, z1Before, "Working Context pins/mutes & CYOA toggle must keep Zone 1 100% byte-identical");
+});

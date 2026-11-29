@@ -1406,6 +1406,7 @@ export async function openCharactersSection(rt: DashboardRuntime, ctx: PiExtensi
     const pick = await ctx.ui.select("👥 人物与关系", [
       ...actorRows,
       ...(worldStatsCount > 0 ? [`🌍 世界全局数值（${worldStatsCount} 项，非人物）`] : []),
+      `🧥 外貌、物理状态与空间站位（${Object.keys(s.physicalState).length} 角色${s.spatialNotes ? " · 含站位" : ""}）`,
       `🤝 人物承诺与契约（生效 ${Array.from(s.commitments.values()).filter((c) => c.status === "active").length} / 共 ${s.commitments.size} 条）`,
       `🕸 人物关系网（NPC↔NPC ${Object.keys(s.pairBonds).length} 条 · 后台日程 ${Object.keys(s.npcAgendas).length} 个）`,
       `🧑 切换玩家马甲（当前：${s.currentPersona.name}）`,
@@ -1417,6 +1418,8 @@ export async function openCharactersSection(rt: DashboardRuntime, ctx: PiExtensi
 
     if (pick.startsWith("🌍")) {
       await openActorProfile(rt, ctx, "world");
+    } else if (pick.startsWith("🧥")) {
+      await openPhysicalSceneManager(rt, ctx);
     } else if (pick.startsWith("🤝")) {
       await openCommitmentsManager(rt, ctx);
     } else if (pick.startsWith("🕸")) {
@@ -1548,7 +1551,10 @@ export async function openMemoryBookSection(rt: DashboardRuntime, ctx: PiExtensi
     const hookRows = openHooks.map((h, i) => `◇ 伏笔 #${i + 1}：${h.summary.slice(0, 38)}`);
     const cardForKi = rt.getCard();
     const kiStats = cardForKi?.knowledgeIndex;
+    const pinCount = (s.workingContextPins ?? []).length;
+    const muteCount = Object.values(s.workingContextMutes ?? {}).filter((t) => t > 0).length;
     const options: string[] = [
+      `🔍 工作上下文调控（置顶 ${pinCount} · 屏蔽 ${muteCount} · X-Ray 透视）`,
       `🧠 卡体知识库与实体图谱（${kiStats ? `${kiStats.chapters.length} 章 · ${kiStats.entities.length} 实体` : "查看"}）`,
       `🗂 世界书管理（${getAllLore(rt).length} 条）`,
       `📚 记忆书归档章节（${s.memoryBooks.size} 章）`,
@@ -1572,6 +1578,10 @@ export async function openMemoryBookSection(rt: DashboardRuntime, ctx: PiExtensi
     );
     if (!pick || pick.startsWith("←")) return "back";
 
+    if (pick.startsWith("🔍")) {
+      await rt.openXRay(ctx);
+      continue;
+    }
     if (pick.startsWith("📚")) {
       await openMemoryBookChapters(rt, ctx);
       continue;
@@ -2049,25 +2059,21 @@ export async function openNotesAndPacing(rt: DashboardRuntime, ctx: PiExtensionC
     const s = rt.getState();
     const antiGodmoding = Boolean((s as SessionRpState & { antiGodmoding?: boolean }).antiGodmoding);
     const options = [
-      `🎚 叙事节奏（${PACING_ZH[s.pacingMode]}）`,
-      `✒️ 回复篇幅与视角`,
-      `🚫 反套话禁词表（${s.bannedPhrases.length} 词）`,
-      `🛡 防抢戏开关（严禁代演玩家）：${antiGodmoding ? "● 开" : "○ 关"}`,
-      "✂️ 局部定向改写上一条回复",
-      `💭 角色内心独白：${s.innerMonologue ? "● 开" : "○ 关"}`,
-      "⚡ 快捷回复 / 动作宏",
-      `✨ AI 深度建档（${rt.getCard()?.worldProfile?.source === "llm-analyzed" ? "已建档" : "启发式"}）`,
-      "💾 导出世界存档快照",
-      "📂 导入世界存档快照",
       "+ 新增导演指令",
       ...s.notes.map(
         (n, i) => `▪ #${i + 1} ${n.text.slice(0, 40)}${n.remainingTurns !== null ? ` (${n.remainingTurns}轮)` : " (常驻)"}`,
       ),
       ...(s.notes.length > 0 ? ["🧹 清空全部导演指令"] : []),
-      "⚙ 高级设置、状态透视与资产库",
+      `🎚 叙事节奏（${PACING_ZH[s.pacingMode]}）`,
+      `✒️ 回复篇幅与视角`,
+      `🎲 回合末行动选项（CYOA）：${s.cyoaChoices ? "● 开" : "○ 关"}`,
+      `💭 角色内心独白：${s.innerMonologue ? "● 开" : "○ 关"}`,
+      `🛡 防抢戏开关（严禁代演玩家）：${antiGodmoding ? "● 开" : "○ 关"}`,
+      `🚫 反套话禁词表（${s.bannedPhrases.length} 词）`,
+      "⚡ 快捷回复 / 动作宏",
       "← 返回主面板",
     ];
-    const pick = await ctx.ui.select("🎬 导演台与设置", options);
+    const pick = await ctx.ui.select("🎬 导演与文风", options);
     if (!pick || pick.startsWith("←")) return "back";
 
     if (pick.startsWith("✒️")) {
@@ -2096,6 +2102,11 @@ export async function openNotesAndPacing(rt: DashboardRuntime, ctx: PiExtensionC
       rt.commitTx({ kind: "config_patch", innerMonologue: next });
       rt.refreshHud(ctx);
       ctx.ui.notify(`角色内心独白已${next ? "开启" : "关闭"}`, "info");
+    } else if (pick.startsWith("🎲")) {
+      const next = !s.cyoaChoices;
+      rt.commitTx({ kind: "config_patch", cyoaChoices: next });
+      rt.refreshHud(ctx);
+      ctx.ui.notify(`回合末行动选项（CYOA）已${next ? "开启（每轮末尾附 3–4 条差异化行动选项，仍可自由输入）" : "关闭"}`, "info");
     } else if (pick.startsWith("🛡")) {
       await rt.toggleAntiGodmoding?.(ctx);
     } else if (pick.startsWith("💾")) {
@@ -2177,24 +2188,43 @@ async function openRpgToolsSection(rt: DashboardRuntime, ctx: PiExtensionContext
     const hudZh = s.hudMode === "off" ? "关" : s.hudMode === "full" ? "完整" : "精简";
     const settleZh = s.settlementMode === "sidecar-light" ? "后台小模型" : s.settlementMode === "off" ? "纯文学关闭" : "主模型随行";
 
-    const pick = await ctx.ui.select("⚙ 系统设置与资产库", [
+    const undoableCount = s.auditLog.filter((r) => Boolean(r.undoTx)).length;
+    const pick = await ctx.ui.select("⚙ 会话、存档与系统", [
+      `✨ AI 深度建档（${rt.getCard()?.worldProfile?.source === "llm-analyzed" ? "已建档" : "启发式"}）`,
+      "💾 导出世界存档快照",
+      "📂 导入世界存档快照",
+      "🎲 快捷掷骰检定",
+      "⏳ 幕间世界推演 / 切场景",
+      `↩ 查看状态变更并撤销（可撤销 ${undoableCount} 条）`,
       `🖥 状态栏显示（${hudZh}）`,
       `🎛 酒馆预设（${s.presetId ?? "未启用"}）`,
       `⚙️ 记账模式（${settleZh}）`,
       `🤖 后台小模型（${s.sidecarModel || "未配置"}）`,
       `🛡 原味直通（${s.rawPassthrough ? "● 开" : "○ 关"}）`,
-      `📏 世界书字数预算（${s.loreTokenBudget}）`,
+      `📏 世界书字数预算（${s.loreTokenBudget}t）`,
       `🎛 应用预设采样（${s.applyPresetSampling ? "● 开" : "○ 关"}）`,
       `🧠 向量语义召回（${loadUiPrefs().embeddingConfig?.enabled ? "● 开" : "○ 关"}）`,
       `⚡ 持续状态管理（${Object.keys(s.conditions).length} 项）`,
-      "🔎 上下文透视与撤销",
       "🌍 会话总览与导入报告",
       "🗂 资产库管理（卡 / 预设 / 马甲）",
-      "← 返回上一级",
+      "← 返回主面板",
     ]);
     if (!pick || pick.startsWith("←")) return "back";
 
-    if (pick.startsWith("🖥")) {
+    if (pick.startsWith("✨")) {
+      await rt.analyzeCard(ctx);
+    } else if (pick.startsWith("💾")) {
+      await rt.exportWorldSave?.(ctx);
+    } else if (pick.startsWith("📂")) {
+      await rt.importWorldSave?.(ctx);
+    } else if (pick.startsWith("🎲")) {
+      await rt.quickRoll(ctx);
+    } else if (pick.startsWith("⏳")) {
+      await rt.skipScene(ctx);
+      return "close";
+    } else if (pick.startsWith("↩")) {
+      await rt.undoLast(ctx, false);
+    } else if (pick.startsWith("🖥")) {
       await rt.setHud?.(ctx);
     } else if (pick.startsWith("🎛 酒馆预设")) {
       await rt.pickPreset?.(ctx);
@@ -2205,12 +2235,13 @@ async function openRpgToolsSection(rt: DashboardRuntime, ctx: PiExtensionContext
     } else if (pick.startsWith("🛡")) {
       await rt.toggleRawPassthrough?.(ctx);
     } else if (pick.startsWith("📏")) {
-      const budgetRaw = await ctx.ui.input("动态世界书预算（建议 800 ~ 4000）", String(s.loreTokenBudget));
+      const budgetRaw = await ctx.ui.input("动态世界书预算（建议 2000 ~ 16000，最高 24000）", String(s.loreTokenBudget));
       if (budgetRaw === undefined) continue;
       const val = Number(budgetRaw.trim());
       if (Number.isFinite(val) && val >= 200) {
-        rt.commitTx({ kind: "config_patch", loreTokenBudget: Math.min(8000, Math.round(val)) });
-        ctx.ui.notify(`动态世界书预算已调整为 ${Math.min(8000, Math.round(val))}`, "info");
+        const clamped = Math.min(24000, Math.round(val));
+        rt.commitTx({ kind: "config_patch", loreTokenBudget: clamped });
+        ctx.ui.notify(`动态世界书预算已调整为 ${clamped}t`, "info");
       }
     } else if (pick.startsWith("🎛 应用预设采样")) {
       const next = !s.applyPresetSampling;
@@ -2220,8 +2251,6 @@ async function openRpgToolsSection(rt: DashboardRuntime, ctx: PiExtensionContext
       await openEmbeddingConfigManager(ctx);
     } else if (pick.startsWith("⚡")) {
       await openConditionsManager(rt, ctx);
-    } else if (pick.startsWith("🔎")) {
-      if ((await openXRayAndAuditSection(rt, ctx)) === "close") return "close";
     } else if (pick.startsWith("🌍")) {
       await openOverviewAndAudit(rt, ctx);
     } else if (pick.startsWith("🗂")) {
@@ -2522,6 +2551,198 @@ async function openLedgerOverview(rt: DashboardRuntime, ctx: PiExtensionContext)
   }
 }
 
+// ---------------------------------------------------------------------------
+// 0. 统一任务与线索板 (Goal Consistency Hub: Objective + Commitments + Storylets + Clocks + Foresights + Consequences)
+// ---------------------------------------------------------------------------
+export async function openQuestBoard(rt: DashboardRuntime, ctx: PiExtensionContext): Promise<void> {
+  while (true) {
+    const s = rt.getState();
+    const activeCommitments = Array.from(s.commitments.values()).filter((c) => c.status === "active");
+    const activeStorylets = Array.from(s.storylets.values())
+      .filter((st) => st.status === "triggered" || st.status === "armed")
+      .sort((a, b) => (a.status === "triggered" ? 0 : 1) - (b.status === "triggered" ? 0 : 1));
+    const openClocks = Object.values(s.clocks).filter((c) => !c.completed);
+    const openForesights = Array.from(s.foresights.values()).filter((f) => f.status === "open");
+    const pendingEchoes = Array.from(s.consequences.values()).filter((e) => e.status === "pending");
+
+    const condCount = Object.keys(s.conditions).length;
+    const locShort = clipChars((s.location || "未设定").replace(/[（(][^）)]*[）)]/g, "").trim() || "未设定", 12);
+    const options: string[] = [
+      `🎯 当前目标：${s.sceneObjective ? clipChars(s.sceneObjective, 34) : "未设定（点击填写）"}`,
+      ...(s.encounter ? [`⚔ 当前冲突局势：${s.encounter.title}（第${s.encounter.round}拍）`] : []),
+      ...(condCount > 0 ? [`✨ 当前持续状态（${condCount} 项 Buff/Debuff）`] : []),
+      ...activeCommitments.map((c, i) => `🤝 #${i + 1} [${c.actor}] ${clipChars(c.promise, 28)}`),
+      ...activeStorylets.map((st, i) => `🎭 #${i + 1} [${st.status === "triggered" ? "进行中" : "待触发"}] ${clipChars(st.title, 26)}`),
+      ...openClocks.map((c, i) => `⏱ #${i + 1} ${clipChars(c.label, 22)} (${c.value}/${c.max})`),
+      ...openForesights.map((f, i) => `🪝 #${i + 1} ${clipChars(f.summary, 30)}`),
+      ...pendingEchoes.map((e, i) => `⚡ #${i + 1} ${clipChars(e.consequence || e.choice, 30)}`),
+      `🌍 场景与沙盒细节（${locShort} · 路网 · 势力 · 切场 · 镜头）`,
+      `📋 近期变更日志与动态一览（共 ${s.auditLog.length} 条记录）`,
+      "📂 分项管理（契约 / 剧情卡 / 时钟 / 状态 / 冲突 / 因果）",
+      "← 返回主面板",
+    ];
+
+    const totalThreads =
+      (s.sceneObjective ? 1 : 0) +
+      activeCommitments.length +
+      activeStorylets.length +
+      openClocks.length +
+      openForesights.length +
+      pendingEchoes.length;
+    const pick = await ctx.ui.select(`📜 任务与线索板（共 ${totalThreads} 条活跃线索）`, options);
+    if (!pick || pick.startsWith("←")) return;
+
+    if (pick.startsWith("⚔")) {
+      await openEncounterManager(rt, ctx);
+      continue;
+    }
+
+    if (pick.startsWith("✨")) {
+      await openConditionsManager(rt, ctx);
+      continue;
+    }
+
+    if (pick.startsWith("🌍")) {
+      if ((await openSceneSection(rt, ctx)) === "close") return;
+      continue;
+    }
+
+    if (pick.startsWith("📋")) {
+      await openLedgerOverview(rt, ctx);
+      continue;
+    }
+
+    if (pick.startsWith("🎯")) {
+      const next = await ctx.ui.input("修改当前场景目标（留空清除）", s.sceneObjective);
+      if (next !== undefined) {
+        rt.commitTx({ kind: "scene_objective_set", objective: next.trim() });
+        rt.refreshHud(ctx);
+        ctx.ui.notify(next.trim() ? `🎯 当前目标已更新：${next.trim()}` : "已清除当前目标。", "info");
+      }
+      continue;
+    }
+
+    if (pick.startsWith("🤝 #")) {
+      const idx = Number(/^🤝 #(\d+)/.exec(pick)?.[1]) - 1;
+      const c = activeCommitments[idx];
+      if (!c) continue;
+      const act = await ctx.ui.select(`🤝 ${c.actor} 的承诺：${c.promise}`, [
+        "✅ 标记为已履约",
+        "💔 标记为已违约",
+        "📝 打开完整契约管理",
+        "← 返回",
+      ]);
+      if (!act || act.startsWith("←")) continue;
+      if (act.startsWith("✅") || act.startsWith("💔")) {
+        rt.commitTx({
+          kind: "commitment_upsert",
+          commitment: { ...c, status: act.startsWith("✅") ? "fulfilled" : "broken" },
+        });
+        rt.refreshHud(ctx);
+        ctx.ui.notify(`契约状态已更新。`, "info");
+      } else {
+        await openCommitmentsManager(rt, ctx);
+      }
+      continue;
+    }
+
+    if (pick.startsWith("🎭 #")) {
+      const idx = Number(/^🎭 #(\d+)/.exec(pick)?.[1]) - 1;
+      const st = activeStorylets[idx];
+      if (!st) continue;
+      const act = await ctx.ui.select(`🎭 剧情卡：${st.title}（${st.status === "triggered" ? "进行中" : "待触发"}）`, [
+        ...(st.status === "armed" ? ["🔥 立即触发此剧情卡"] : []),
+        "✅ 标记为已完结（自动结算后效）",
+        "📝 打开完整剧情卡管理",
+        "← 返回",
+      ]);
+      if (!act || act.startsWith("←")) continue;
+      if (act.startsWith("🔥")) {
+        rt.commitTx({ kind: "storylet_upsert", storylet: { ...st, status: "triggered" } });
+        ctx.ui.notify(`🎭 已触发剧情卡「${st.title}」。`, "info");
+      } else if (act.startsWith("✅")) {
+        rt.commitTx({ kind: "storylet_upsert", storylet: { ...st, status: "completed" } });
+        if (st.postEffects?.setFlags) {
+          for (const [k, v] of Object.entries(st.postEffects.setFlags)) {
+            rt.commitTx({ kind: "flag_set", flag: k, value: v });
+          }
+        }
+        if (st.postEffects?.nextObjective) {
+          rt.commitTx({ kind: "scene_objective_set", objective: st.postEffects.nextObjective });
+        }
+        rt.refreshHud(ctx);
+        ctx.ui.notify(`✅ 剧情卡「${st.title}」已完结。`, "info");
+      } else {
+        await openStoryletsManager(rt, ctx);
+      }
+      continue;
+    }
+
+    if (pick.startsWith("⏱ #")) {
+      const idx = Number(/^⏱ #(\d+)/.exec(pick)?.[1]) - 1;
+      const ck = openClocks[idx];
+      if (!ck) continue;
+      const act = await ctx.ui.select(`⏱ 时钟：${ck.label}（${ck.value}/${ck.max}）`, [
+        "+1 推进一格",
+        "-1 回退一格",
+        "📝 打开完整时钟管理",
+        "← 返回",
+      ]);
+      if (!act || act.startsWith("←")) continue;
+      if (act.startsWith("+1") || act.startsWith("-1")) {
+        rt.commitTx({
+          kind: "progress_clock",
+          clockId: ck.clockId,
+          label: ck.label,
+          delta: act.startsWith("+1") ? 1 : -1,
+          max: ck.max,
+          onComplete: ck.onComplete,
+        });
+        rt.refreshHud(ctx);
+      } else {
+        await openClocksManager(rt, ctx);
+      }
+      continue;
+    }
+
+    if (pick.startsWith("🪝 #")) {
+      const idx = Number(/^🪝 #(\d+)/.exec(pick)?.[1]) - 1;
+      const hook = openForesights[idx];
+      if (!hook) continue;
+      const ok = await ctx.ui.confirm("回收伏笔", `将伏笔「${hook.summary}」标记为已回收？`);
+      if (ok) {
+        rt.commitTx({ kind: "foresight_upsert", hook: { ...hook, status: "paid_off" } });
+        ctx.ui.notify("🪝 伏笔已标记回收。", "info");
+      }
+      continue;
+    }
+
+    if (pick.startsWith("⚡ #")) {
+      await openConsequencesManager(rt, ctx);
+      continue;
+    }
+
+    if (pick.startsWith("📂")) {
+      const sub = await ctx.ui.select("跳转分项管理", [
+        "🤝 人物承诺与契约",
+        "🎭 剧情卡管理",
+        "⏱ 进度时钟管理",
+        "✨ 持续状态（Buff/Debuff）",
+        "⚔ 冲突局势管理",
+        "⚡ 因果回响管理",
+        "← 返回",
+      ]);
+      if (!sub || sub.startsWith("←")) continue;
+      if (sub.startsWith("🤝")) await openCommitmentsManager(rt, ctx);
+      else if (sub.startsWith("🎭")) await openStoryletsManager(rt, ctx);
+      else if (sub.startsWith("⏱")) await openClocksManager(rt, ctx);
+      else if (sub.startsWith("✨")) await openConditionsManager(rt, ctx);
+      else if (sub.startsWith("⚔")) await openEncounterManager(rt, ctx);
+      else if (sub.startsWith("⚡")) await openConsequencesManager(rt, ctx);
+    }
+  }
+}
+
 export async function openRpDashboard(
   rt: DashboardRuntime,
   ctx: PiExtensionContext,
@@ -2575,21 +2796,31 @@ export async function openRpDashboard(
     const card = rt.getCard();
     const openHooks = Array.from(s.foresights.values()).filter((h) => h.status === "open").length;
     const pendingEchoes = Array.from(s.consequences.values()).filter((e) => e.status === "pending").length;
+    const activeCommitCount = Array.from(s.commitments.values()).filter((c) => c.status === "active").length;
+    const activeStoryCount = Array.from(s.storylets.values()).filter((st) => st.status === "triggered" || st.status === "armed").length;
+    const openClockCount = Object.values(s.clocks).filter((c) => !c.completed).length;
     const activeFactsList = getActiveFacts(s);
     const title = `◆ ${[card?.identity.name ?? s.cardSlug ?? "RP", s.era, s.worldTimeLabel, `T${s.turn}`].filter(Boolean).join(" · ")}`;
     const activeFlagsCount = Object.values(s.flags).filter(Boolean).length;
     const lastUndoable = s.auditLog.filter((r) => Boolean(r.undoTx)).at(-1);
     const locShort = clipChars((s.location || "未设定").replace(/[（(][^）)]*[）)]/g, "").trim() || "未设定", 12);
     const personaShort = clipChars(s.currentPersona.name, 12);
+    const questSummary = [
+      s.sceneObjective ? "目标" : "",
+      activeCommitCount ? `契约 ${activeCommitCount}` : "",
+      activeStoryCount ? `剧情 ${activeStoryCount}` : "",
+      openClockCount ? `时钟 ${openClockCount}` : "",
+      openHooks ? `伏笔 ${openHooks}` : "",
+    ].filter(Boolean).join(" · ") || "查看/设定目标";
+    const kbLabel = card?.knowledgeIndex ? ` · ${card.knowledgeIndex.chapters.length}章` : "";
     const choice = await ctx.ui.select(title, [
-      `1. 📋 本局动态（变更 ${s.auditLog.length} · 事实 ${activeFactsList.length} · 伏笔 ${openHooks}${activeFlagsCount ? ` · 标记 ${activeFlagsCount}` : ""}）`,
-      `2. 📍 场景与世界（${locShort} · 时钟 ${Object.keys(s.clocks).length}）`,
-      `3. 👥 人物与关系（马甲：${personaShort}）`,
-      `4. 📖 记忆与世界书（事实 ${activeFactsList.length} · 因果 ${pendingEchoes} · 书 ${getAllLore(rt).length}）`,
-      `5. 🎬 导演台与设置（节奏：${PACING_ZH[s.pacingMode]} · 风格 · 存档）`,
-      `6. 🧠 知识库与实体图谱（${card?.knowledgeIndex ? `${card.knowledgeIndex.chapters.length} 章 · ${card.knowledgeIndex.entities.length} 实体` : "检视"}）`,
+      `1. 📜 任务与剧情（${questSummary} · ${locShort}）`,
+      `2. 👥 人物与背包（马甲：${personaShort} · 契约 ${activeCommitCount}）`,
+      `3. 🧠 记忆与设定（世界书 ${getAllLore(rt).length}${kbLabel} · 事实 ${activeFactsList.length}）`,
+      `4. 🎬 导演与文风（节奏：${PACING_ZH[s.pacingMode]}${s.cyoaChoices ? " · CYOA开" : ""}${s.notes.length ? ` · 指令 ${s.notes.length}` : ""}）`,
+      `5. ⚙ 会话、存档与系统（建档 · 存档 · 预算 ${s.loreTokenBudget}t）`,
       ...(lastUndoable ? [`↩ 撤销上次变更（${clipChars(formatUndoSummary(lastUndoable.summary), 20)}）`] : []),
-      "7. 🚪 退出本会话角色扮演",
+      "6. 🚪 退出本会话角色扮演",
     ]);
 
     if (!choice || choice.startsWith("✕")) return;
@@ -2597,13 +2828,12 @@ export async function openRpDashboard(
       await rt.undoLast(ctx, true);
       continue;
     }
-    if (choice.startsWith("1.")) await openLedgerOverview(rt, ctx);
-    else if (choice.startsWith("2.")) { if ((await openSceneSection(rt, ctx)) === "close") return; }
-    else if (choice.startsWith("3.")) await openCharactersSection(rt, ctx);
-    else if (choice.startsWith("4.")) { if ((await openMemoryBookSection(rt, ctx)) === "close") return; }
-    else if (choice.startsWith("5.")) { if ((await openNotesAndPacing(rt, ctx)) === "close") return; }
-    else if (choice.startsWith("6.")) await openCardKnowledgeInspector(rt, ctx);
-    else if (choice.startsWith("7.")) {
+    if (choice.startsWith("1.")) await openQuestBoard(rt, ctx);
+    else if (choice.startsWith("2.")) await openCharactersSection(rt, ctx);
+    else if (choice.startsWith("3.")) { if ((await openMemoryBookSection(rt, ctx)) === "close") return; }
+    else if (choice.startsWith("4.")) { if ((await openNotesAndPacing(rt, ctx)) === "close") return; }
+    else if (choice.startsWith("5.")) { if ((await openRpgToolsSection(rt, ctx)) === "close") return; }
+    else if (choice.startsWith("6.")) {
       await rt.exitRp(ctx, true);
       return;
     }

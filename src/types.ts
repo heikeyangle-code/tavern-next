@@ -889,6 +889,14 @@ export type PacingMode = "relaxed" | "balanced" | "dramatic";
 export type ResponseLengthMode = "concise" | "standard" | "novel";
 export type NarrativePovMode = "auto" | "second" | "third" | "first_char";
 
+export interface WorkingContextPin {
+  id: string;
+  source: "lore" | "card_knowledge" | "custom";
+  title: string;
+  text: string;
+  remainingTurns: number;
+}
+
 export type RpTxEntry =
   | {
       kind: "bind";
@@ -917,6 +925,7 @@ export type RpTxEntry =
       sidecarModel?: string | null;
       innerMonologue?: boolean;
       applyPresetSampling?: boolean;
+      cyoaChoices?: boolean;
     }
   | { kind: "persona_set"; persona: PersonaProfile }
   | { kind: "note_set"; note: DirectorNote }
@@ -1009,7 +1018,11 @@ export type RpTxEntry =
   | { kind: "tension_set"; value: number; reason?: string }
   | { kind: "condition_upsert"; condition: ActiveCondition }
   | { kind: "condition_remove"; id: string; reason?: string }
-  | { kind: "roll_record"; roll: RollRecord };
+  | { kind: "roll_record"; roll: RollRecord }
+  | { kind: "working_context_pin"; pin: WorkingContextPin }
+  | { kind: "working_context_unpin"; id: string }
+  | { kind: "working_context_mute"; id: string; title?: string; turns: number }
+  | { kind: "working_context_clear" };
 
 export interface SessionRpState {
   active: boolean;
@@ -1088,4 +1101,7 @@ export interface SessionRpState {
   slopCounts?: Record<string, number>;
   conditions: Record<string, ActiveCondition>;
   lastRoll: RollRecord | null;
+  cyoaChoices?: boolean;
+  workingContextPins?: WorkingContextPin[];
+  workingContextMutes?: Record<string, number>;
 }

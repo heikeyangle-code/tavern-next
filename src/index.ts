@@ -87,7 +87,7 @@ import {
   bindCardToCurrentSession,
 } from "./ui/actions.js";
 import { makeDashboardRuntime, openRpMenu, registerRpCommands } from "./ui/commands.js";
-import { openCardKnowledgeInspector, openRpDashboard } from "./ui/dashboard.js";
+import { openCardKnowledgeInspector, openCharactersSection, openNotesAndPacing, openQuestBoard, openRpDashboard } from "./ui/dashboard.js";
 import { registerRpShortcuts } from "./ui/shortcuts.js";
 
 function extractMessageText(msg: PiMessage | undefined): string {
@@ -486,6 +486,9 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     openMenu: (ctx) => openRpMenu(runtime, ctx),
     openDashboard: (ctx) => openRpDashboard(makeDashboardRuntime(runtime), ctx),
     quickReplies: (ctx) => actionQuickReplies(runtime, ctx, ""),
+    openQuestBoard: (ctx) => openQuestBoard(makeDashboardRuntime(runtime), ctx),
+    openCharacters: (ctx) => openCharactersSection(makeDashboardRuntime(runtime), ctx),
+    openDirector: async (ctx) => { await openNotesAndPacing(makeDashboardRuntime(runtime), ctx); },
     openXRay: (ctx) => actionXRay(runtime, ctx),
     openKnowledge: (ctx) => openCardKnowledgeInspector(makeDashboardRuntime(runtime), ctx),
     impersonate: (ctx) => actionImpersonate(runtime, ctx, ""),
@@ -678,6 +681,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
           registry,
           tokenBudget: cardKbBudget,
           maxPassages: 6,
+          mutedIds: state.workingContextMutes,
         })
       : { passages: [], traces: [], usedTokens: 0 };
 

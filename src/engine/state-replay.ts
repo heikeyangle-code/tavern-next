@@ -172,6 +172,9 @@ export function createInitialRpState(): SessionRpState {
     slopCounts: {},
     conditions: {},
     lastRoll: null,
+    cyoaChoices: false,
+    workingContextPins: [],
+    workingContextMutes: {},
   };
 }
 
@@ -242,6 +245,7 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
       if (tx.sidecarModel !== undefined) state.sidecarModel = tx.sidecarModel || undefined;
       if (tx.innerMonologue !== undefined) state.innerMonologue = tx.innerMonologue;
       if (tx.applyPresetSampling !== undefined) state.applyPresetSampling = tx.applyPresetSampling;
+      if (tx.cyoaChoices !== undefined) state.cyoaChoices = tx.cyoaChoices;
       break;
 
     case "persona_set":
@@ -342,6 +346,20 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
             } else {
               state.conditions[cid] = { ...cond, remainingTurns: nextRem };
             }
+          }
+        }
+        // Auto-evict temporary Working Context pins & mutes (REM / memory governance TTL)
+        if (state.workingContextPins && state.workingContextPins.length > 0) {
+          state.workingContextPins = state.workingContextPins
+            .map((p) => ({ ...p, remainingTurns: p.remainingTurns - 1 }))
+            .filter((p) => p.remainingTurns > 0);
+        }
+        if (state.workingContextMutes) {
+          for (const [mid, rem] of Object.entries(state.workingContextMutes)) {
+            if (rem >= 999_000) continue; // session-long mute
+            const nextRem = rem - 1;
+            if (nextRem <= 0) delete state.workingContextMutes[mid];
+            else state.workingContextMutes[mid] = nextRem;
           }
         }
       }
@@ -1171,6 +1189,52 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
           source: tx.roll.source === "manual" ? "user" : "tool",
         });
       }
+      break;
+    }
+
+    case "working_context_pin": {
+      if (!state.workingContextPins) state.workingContextPins = [];
+      const cleaned = {
+        ...tx.pin,
+        title: tx.pin.title.trim(),
+        text: tx.pin.text.trim(),
+        remainingTurns: Math.max(1, Math.min(10, Math.round(tx.pin.remainingTurns))),
+      };
+      if (!cleaned.id || !cleaned.text) break;
+      const idx = state.workingContextPins.findIndex((p) => p.id === cleaned.id);
+      if (idx >= 0) state.workingContextPins[idx] = cleaned;
+      else state.workingContextPins.push(cleaned);
+      // Pinning an item overrides any active mute on that same ID
+      if (state.workingContextMutes && state.workingContextMutes[cleaned.id]) {
+        delete state.workingContextMutes[cleaned.id];
+      }
+      break;
+    }
+
+    case "working_context_unpin": {
+      if (state.workingContextPins) {
+        state.workingContextPins = state.workingContextPins.filter((p) => p.id !== tx.id);
+      }
+      break;
+    }
+
+    case "working_context_mute": {
+      if (!state.workingContextMutes) state.workingContextMutes = {};
+      if (tx.turns <= 0) {
+        delete state.workingContextMutes[tx.id];
+      } else {
+        state.workingContextMutes[tx.id] = Math.round(tx.turns);
+        // Muting an item also removes any active pin on that same ID
+        if (state.workingContextPins) {
+          state.workingContextPins = state.workingContextPins.filter((p) => p.id !== tx.id);
+        }
+      }
+      break;
+    }
+
+    case "working_context_clear": {
+      state.workingContextPins = [];
+      state.workingContextMutes = {};
       break;
     }
   }
