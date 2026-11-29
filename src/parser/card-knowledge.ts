@@ -27,9 +27,9 @@ import { estimateTokens } from "../context/token-budget.js";
 import type { EntityRegistry } from "../memory/entity-registry.js";
 
 /** Generous modern threshold: cards <= 24K tokens stay 100% verbatim in Zone 1 without splitting. */
-export const DEFAULT_ZONE1_DIRECT_TOKEN_LIMIT = 24_000;
+export const DEFAULT_ZONE1_DIRECT_TOKEN_LIMIT = 48_000;
 /** Generous Zone 1 skeleton cap when dual-track mode activates on giant 50K-500K cards. */
-export const DEFAULT_ZONE1_SKELETON_TOKEN_LIMIT = 12_000;
+export const DEFAULT_ZONE1_SKELETON_TOKEN_LIMIT = 20_000;
 
 /**
  * Supports Markdown `#`–`####`, Chinese `第X卷/章/节/回/部/篇`, `【...】`, `== ... ==`,
@@ -297,8 +297,8 @@ function splitChapterIntoPassages(
   chapterPath: string,
   body: string,
   startCharOffset: number,
-  targetChars = 440,
-  overlapChars = 60,
+  targetChars = 900,
+  overlapChars = 120,
 ): CardPassageNode[] {
   const clean = body.trim();
   if (!clean) return [];
@@ -610,7 +610,7 @@ export function recallCardKnowledge(options: {
     queryText,
     registry,
     tokenBudget,
-    maxPassages = 6,
+    maxPassages = 10,
     isManual = false,
     mutedIds,
     semanticScores,

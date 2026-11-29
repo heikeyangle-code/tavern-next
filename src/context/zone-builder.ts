@@ -128,6 +128,8 @@ function buildEngineProtocol(
       "`obj:`",
       "`fact: 事实 [witness: ...]`",
       "`fact_off: 旧事实ID`",
+      "`clue: 线索 | 指向`",
+      "`spatial: 空间遮挡说明`",
       "`spread: 事实ID -> NPC`",
       "`belief: A->B: 信念 | 诱因`",
       "`echo: 选择 -> 后果`",
@@ -597,7 +599,7 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   const dramaBeats: string[] = [];
   const activeStoryletsForBeat = evaluateActiveStorylets(state);
   const xrayStoryletTitles: string[] = activeStoryletsForBeat.slice(0, 2).map((st) => st.title);
-  for (const st of activeStoryletsForBeat.slice(0, 2)) {
+  for (const st of activeStoryletsForBeat) {
     dramaBeats.push(
       `[STORYLET id="${st.id}"] ${st.title}: ${st.triggerPrompt} (Once played out, record \`storylet_done: ${st.id}\` in [[RP_DELTA]])`,
     );
@@ -1290,7 +1292,7 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   };
   // Generous modern Zone 3 cap (4,800 - 9,600 tokens)
   const loreTokenBudget = state.loreTokenBudget || 4000;
-  const zone3Cap = maxZone3Tokens ?? Math.max(4800, Math.min(9600, loreTokenBudget + 3200));
+  const zone3Cap = maxZone3Tokens ?? Math.max(6400, Math.min(28000, loreTokenBudget + 4800));
   let totalTokens = sections.reduce((sum, s) => sum + estimateTokens(s.text), 0);
   if (totalTokens > zone3Cap) {
     const keepFlags = sections.map(() => true);

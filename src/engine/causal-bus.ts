@@ -51,8 +51,9 @@ export function evaluateCausalCascades(args: {
         });
       }
     }
-    // Check if any off-screen NPC with etaTurns === 0 has arrived at the new location
+    // Check if any off-screen NPCs with etaTurns === 0 have arrived at the new location (batched into one location_set!)
     const nextLocLow = tx.location.toLowerCase();
+    const arrivingActors: string[] = [];
     for (const ag of Object.values(state.npcAgendas)) {
       if (ag.etaTurns === 0) {
         const agText = `${ag.goal} ${ag.currentActivity}`.toLowerCase();
@@ -60,16 +61,17 @@ export function evaluateCausalCascades(args: {
           const alreadyPresent = state.presentNpcs.some((n) =>
             registry ? registry.sameEntity(n, ag.actorId) : n.toLowerCase() === ag.actorId.toLowerCase(),
           );
-          if (!alreadyPresent) {
-            derived.push({
-              kind: "location_set",
-              location: tx.location,
-              presentNpcs: [...state.presentNpcs, ag.actorId],
-            });
-          }
+          if (!alreadyPresent) arrivingActors.push(ag.actorId);
           derived.push({ kind: "agenda_delete", actorId: ag.actorId });
         }
       }
+    }
+    if (arrivingActors.length > 0) {
+      derived.push({
+        kind: "location_set",
+        location: tx.location,
+        presentNpcs: Array.from(new Set([...state.presentNpcs, ...arrivingActors])),
+      });
     }
   }
 
@@ -153,6 +155,7 @@ export function evaluateCausalCascades(args: {
   if (tx.kind === "commitment_upsert" && tx.commitment.status === "broken") {
     const c = tx.commitment;
     const echoId = `echo_broken_${c.id}`;
+    // Idempotent guard: only fire ripple once per broken commitment ID
     if (!state.consequences.has(echoId)) {
       derived.push({
         kind: "consequence_upsert",
@@ -166,26 +169,29 @@ export function evaluateCausalCascades(args: {
           status: "pending",
         },
       });
+      derived.push({
+        kind: "belief_update",
+        actorId: c.target,
+        target: c.actor,
+        activatingEvent: `违背承诺：${c.promise}`,
+        belief: `对方不可轻信，曾当面失约。`,
+        emotionalTone: "betrayed",
+        turn: state.turn,
+      });
+      derived.push({
+        kind: "tension_set",
+        value: Math.min(10, (state.sceneTension ?? 3) + 2),
+        reason: `broken_commitment:${c.id}`,
+      });
     }
-    derived.push({
-      kind: "belief_update",
-      actorId: c.target,
-      target: c.actor,
-      activatingEvent: `违背承诺：${c.promise}`,
-      belief: `对方不可轻信，曾当面失约。`,
-      emotionalTone: "betrayed",
-      turn: state.turn,
-    });
-    derived.push({
-      kind: "tension_set",
-      value: Math.min(10, (state.sceneTension ?? 3) + 2),
-      reason: `broken_commitment:${c.id}`,
-    });
   }
 
   // 6. Unify physicalState.condition -> mechanical state.conditions so injuries/restraints affect rolls & encounters
   if (tx.kind === "physical_patch" && tx.snapshot.condition?.trim()) {
     const condLabel = tx.snapshot.condition.trim();
+    if (/^(?:正常|健康|良好|无恙|无异常|无|normal|healthy|fine|ok|none|unharmed)$/i.test(condLabel)) {
+      return derived;
+    }
     const condId = `phys_${tx.snapshot.actorId.toLowerCase()}_${condLabel.slice(0, 12)}`;
     if (!state.conditions[condId]) {
       derived.push({

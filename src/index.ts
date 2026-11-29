@@ -420,11 +420,11 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     const prewarmCfg = loadUiPrefs().embeddingConfig;
     if (prewarmCfg?.enabled) {
       const toPrewarm: string[] = [];
-      for (const e of activeCard.loreBook.entries.slice(0, 256)) {
+      for (const e of getAllActiveLoreEntries().slice(0, 1024)) {
         toPrewarm.push(`${e.title}: ${e.content.slice(0, 1200)}`);
       }
       if (activeCard.knowledgeIndex?.dualTrackActive) {
-        for (const p of activeCard.knowledgeIndex.passages.slice(0, 256)) {
+        for (const p of activeCard.knowledgeIndex.passages.slice(0, 1024)) {
           toPrewarm.push(`${p.contextualPrefix}\n${p.text.slice(0, 1200)}`);
         }
       }
@@ -697,9 +697,9 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       ? state.loreTokenBudget
       : Math.max(state.loreTokenBudget, cardDefaultBudget);
     const hasMemoryBooks = state.memoryBooks.size > 0;
-    const memoryBookBudget = hasMemoryBooks ? Math.min(1200, Math.floor(totalLoreBudget * 0.22)) : 0;
+    const memoryBookBudget = hasMemoryBooks ? Math.min(2400, Math.floor(totalLoreBudget * 0.22)) : 0;
     const isDualTrackCard = Boolean(activeCard.knowledgeIndex?.dualTrackActive && !activeCard.forceFullZone1);
-    const cardKbBudget = isDualTrackCard ? Math.min(2800, Math.floor(totalLoreBudget * 0.42)) : 0;
+    const cardKbBudget = isDualTrackCard ? Math.min(6000, Math.floor(totalLoreBudget * 0.45)) : 0;
     const loreBudget = Math.max(600, totalLoreBudget - memoryBookBudget - (isDualTrackCard ? Math.floor(cardKbBudget * 0.5) : 0));
 
     // Pi SDK async context hook: timeout-bounded (280ms) live semantic query embedding when enabled!
@@ -712,7 +712,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
           ? rankWithAsyncQueryEmbedding(
               embeddingConfig,
               recentQuery,
-              allLoreEntries.slice(0, 256).map((e) => `${e.title}: ${e.content.slice(0, 1200)}`),
+              allLoreEntries.slice(0, 1024).map((e) => `${e.title}: ${e.content.slice(0, 1200)}`),
               { minSimilarity: 0.32, timeoutMs: 280 },
             )
           : Promise.resolve(null),
@@ -720,7 +720,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
           ? rankWithAsyncQueryEmbedding(
               embeddingConfig,
               recentQuery,
-              activeCard.knowledgeIndex.passages.slice(0, 256).map((p) => `${p.contextualPrefix}\n${p.text.slice(0, 1200)}`),
+              activeCard.knowledgeIndex.passages.slice(0, 1024).map((p) => `${p.contextualPrefix}\n${p.text.slice(0, 1200)}`),
               { minSimilarity: 0.32, timeoutMs: 280 },
             )
           : Promise.resolve(null),
@@ -760,7 +760,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
           queryText: recentText,
           registry,
           tokenBudget: cardKbBudget,
-          maxPassages: 6,
+          maxPassages: 10,
           mutedIds: state.workingContextMutes,
           semanticScores: cardSemanticScores,
         })
@@ -953,6 +953,13 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       | undefined;
     const api = typeof modelObj?.api === "string" ? modelObj.api.toLowerCase() : "";
     const provider = typeof modelObj?.provider === "string" ? modelObj.provider.toLowerCase() : "";
+    const modelId = typeof (modelObj as { id?: string } | undefined)?.id === "string" ? String((modelObj as { id?: string }).id) : "";
+    const isThinkingModel = Boolean(
+      next.thinking ||
+      next.reasoning_effort ||
+      /reasoner|thinking|r1|r2|o1|o3|o4|gpt-5|claude-4|opus|sonnet-4|gemini-2.5|gemini-3|deepseek-v4/i.test(modelId),
+    );
+    const safeMaxTokens = (rawMax: number) => (isThinkingModel ? Math.max(4096, rawMax) : rawMax);
 
     let mutated = false;
 
@@ -975,7 +982,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         cfgMutated = true;
       }
       if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
-        existingCfg.maxOutputTokens = s.maxTokens;
+        existingCfg.maxOutputTokens = safeMaxTokens(s.maxTokens);
         cfgMutated = true;
       }
       if (cfgMutated) {
@@ -999,7 +1006,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         mutated = true;
       }
       if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
-        next.max_tokens = s.maxTokens;
+        next.max_tokens = safeMaxTokens(s.maxTokens);
         mutated = true;
       }
       return mutated ? next : undefined;
@@ -1015,7 +1022,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         mutated = true;
       }
       if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
-        next.max_output_tokens = s.maxTokens;
+        next.max_output_tokens = safeMaxTokens(s.maxTokens);
         mutated = true;
       }
       return mutated ? next : undefined;
@@ -1030,7 +1037,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       mutated = true;
     }
     if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
-      next.max_tokens = s.maxTokens;
+      next.max_tokens = safeMaxTokens(s.maxTokens);
       mutated = true;
     }
     if (typeof s.frequencyPenalty === "number" && Number.isFinite(s.frequencyPenalty)) {

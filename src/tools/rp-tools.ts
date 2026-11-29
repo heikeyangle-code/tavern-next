@@ -1210,7 +1210,7 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
     name: "rp_recall",
     label: "RP 深度世界书检索",
     description:
-      "Search/list/read worldbook entries (action='search'|'list'|'read'), plus memory books, facts, and open foresights.",
+      "Search/list/read worldbook & card chapters, or inspect full off-screen world state (action='search'|'list'|'read'|'state').",
     promptSnippet: "Search, list, or read worldbook, memory books & facts.",
     defaultActive: false,
     annotations: { readOnlyHint: true, openWorldHint: false },

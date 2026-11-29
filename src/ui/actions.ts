@@ -2529,7 +2529,7 @@ function collectRecentDialogueLines(ctx: PiExtensionContext, state: SessionRpSta
     const txt = extractMsgPlain(m).trim();
     if (!txt) continue;
     const speaker = m.role === "user" ? state.currentPersona.name : "叙事";
-    out.push(`[${speaker}] ${txt.slice(0, 600)}`);
+    out.push(`[${speaker}] ${txt.slice(0, 2000)}`);
   }
   return out.slice(-limit);
 }
@@ -3804,7 +3804,7 @@ export async function actionRewriteLast(rt: RpRuntimeHandle, ctx: PiExtensionCon
   } else {
     const ok = await ctx.ui.confirm(
       `确认替换为改写版本？（原 ${original.length} 字 → 改写后 ${rewritten.length} 字，原楼层对模型隐藏）`,
-      rewritten.slice(0, 600) + (rewritten.length > 600 ? "\n…（已截断预览）" : ""),
+      rewritten.slice(0, 2000) + (rewritten.length > 600 ? "\n…（已截断预览）" : ""),
     );
     if (!ok) return;
   }
