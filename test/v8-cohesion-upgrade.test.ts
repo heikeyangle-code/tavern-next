@@ -281,3 +281,69 @@ test("v8.3: 14-capsule mobile IA has unique keys and direct bindings for 行动�
   assert.ok(keys.has("alt+m"), "alt+m 世界面板");
   assert.ok(keys.has("alt+r"), "alt+r 换卡/书签");
 });
+
+// ---------------------------------------------------------------------------
+// v8.4: Sleep-Time Memory Consolidator deterministic freshness & ID guard
+// ---------------------------------------------------------------------------
+import type { RpTxEntry } from "../src/types.js";
+import { parseConsolidationResponse, applyConsolidationPlan } from "../src/memory/consolidator.js";
+
+test("v8.4: Sleep-Time Memory Consolidator enforces deterministic freshness, rejects fake IDs & applies reversible cleanups", () => {
+  const st = createInitialRpState();
+  st.active = true;
+  st.turn = 45;
+  st.facts.set("f_old", {
+    id: "f_old",
+    statement: "老蔡对主角充满戒心",
+    validFromTurn: 5,
+    validUntilTurn: null,
+    witnessIds: "public",
+    entities: ["老蔡"],
+  });
+  st.facts.set("f_new", {
+    id: "f_new",
+    statement: "老蔡在雨夜救下主角并结为同盟",
+    validFromTurn: 38,
+    validUntilTurn: null,
+    witnessIds: "public",
+    entities: ["老蔡"],
+  });
+  st.foresights.set("h_1", {
+    id: "h_1",
+    summary: "码头那包土的秘密",
+    status: "open",
+    plantedTurn: 10,
+    triggerHint: "再次提起那包土",
+    entities: ["老蔡"],
+  });
+
+  const rawJson = JSON.stringify({
+    supersededFacts: [
+      { factId: "f_old", supersededById: "f_new", reason: "第38轮已结盟" },
+      { factId: "f_new", supersededById: "f_old", reason: "bad reverse" },
+      { factId: "f_fake_999", reason: "hallucinated" },
+    ],
+    paidOffHooks: [
+      { hookId: "h_1", reason: "第40轮已揭晓" },
+      { hookId: "h_nonexistent", reason: "fake" },
+    ],
+    contradictions: [
+      { summary: "时间线核对提醒", involvedIds: ["f_old", "f_new"] },
+    ],
+  });
+
+  const plan = parseConsolidationResponse(rawJson, st);
+  assert.equal(plan.supersededFacts.length, 1);
+  assert.equal(plan.supersededFacts[0]!.factId, "f_old");
+  assert.equal(plan.paidOffHooks.length, 1);
+  assert.equal(plan.paidOffHooks[0]!.hookId, "h_1");
+  assert.equal(plan.contradictions.length, 1);
+
+  const committed: RpTxEntry[] = [];
+  const applied = applyConsolidationPlan(plan, st, (tx) => committed.push(tx));
+  assert.equal(applied.invalidatedFacts, 1);
+  assert.equal(applied.resolvedHooks, 1);
+  assert.equal(committed.length, 2);
+  assert.equal(committed[0]!.kind, "fact_invalidate");
+  assert.equal(committed[1]!.kind, "foresight_upsert");
+});

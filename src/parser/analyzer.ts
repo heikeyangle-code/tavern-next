@@ -801,7 +801,7 @@ export async function analyzeGiantCardMultiPass(
   sidecarModelKey?: string,
 ): Promise<AnalyzeCardResult | null> {
   const rawDesc = card.frozen.description || "";
-  if (rawDesc.length <= 80_000) {
+  if (rawDesc.length <= 60_000) {
     return analyzeCardWithModel(ctx, card, sidecarModelKey);
   }
 

@@ -58,6 +58,7 @@ export interface DashboardRuntime {
   skipScene(ctx: PiExtensionContext): Promise<void>;
   recapStory(ctx: PiExtensionContext): Promise<void>;
   summarizeOldFloors(ctx: PiExtensionContext): Promise<void>;
+  consolidateMemory?(ctx: PiExtensionContext): Promise<void>;
   generateLoreEntry(ctx: PiExtensionContext): Promise<void>;
   analyzeCard(ctx: PiExtensionContext): Promise<void>;
   switchPersona(ctx: PiExtensionContext): Promise<void>;
@@ -1619,6 +1620,7 @@ export async function openMemoryBookSection(rt: DashboardRuntime, ctx: PiExtensi
       `🔒 秘密与认知盲区（秘密 ${secretCount} · 盲区 ${blindSpots.length}）`,
       `◇ 人物信念与潜台词（${s.beliefs.length} 条${s.beliefs.length > 0 ? ` · ${s.beliefs[s.beliefs.length - 1]!.actorId}→${s.beliefs[s.beliefs.length - 1]!.belief.slice(0, 14)}` : ""}）`,
       "📜 查看前情提要",
+      "🧹 记忆整理与矛盾审计（去重 · 勾销已回收伏笔）",
       "📦 总结并隐藏旧楼层 → 写入记忆书",
       "🙈 隐藏或恢复对话楼层",
       "📖 导出纯净 Markdown 小说",
@@ -1661,6 +1663,10 @@ export async function openMemoryBookSection(rt: DashboardRuntime, ctx: PiExtensi
     }
     if (pick.startsWith("🗂 世界书")) {
       await openLoreManager(rt, ctx);
+      continue;
+    }
+    if (pick.startsWith("🧹")) {
+      await rt.consolidateMemory?.(ctx);
       continue;
     }
     if (pick.startsWith("📜")) {

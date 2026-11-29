@@ -33,7 +33,8 @@ import type {
 } from "../types.js";
 import { unpackFile } from "../parser/unpack.js";
 import { compileCharacterCard } from "../parser/card-compiler.js";
-import { analyzeCardWithModel, applyAnalyzedProfileToCard, extractHeuristicVoiceAnchor } from "../parser/analyzer.js";
+import { analyzeCardWithModel, analyzeGiantCardMultiPass, applyAnalyzedProfileToCard, extractHeuristicVoiceAnchor } from "../parser/analyzer.js";
+import { applyConsolidationPlan, runMemoryConsolidator } from "../memory/consolidator.js";
 import { compileLoreBook } from "../parser/lore-compiler.js";
 import { compileSillyTavernPreset } from "../parser/preset.js";
 import { evaluateMacros } from "../parser/macros.js";
@@ -1795,6 +1796,7 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
     location?: string;
     presentNpcs?: string[];
     clockDeltas?: Array<{ clockId: string; delta: number; reason?: string }>;
+    factionDeltas?: Array<{ factionId: string; repDelta?: number; heatDelta?: number; reason?: string }>;
     offscreenEvents?: Array<{ statement: string; public?: boolean; entities?: string[] }>;
     openingBeat?: string;
   }
@@ -1813,19 +1815,40 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
       .slice(0, 4)
       .map((ag) => `${ag.actorId}: ${ag.goal}${ag.currentActivity ? ` (${ag.currentActivity})` : ""}`);
     const recentFacts = getActiveFacts(state)
-      .slice(0, 6)
+      .slice(-8)
       .map((f) => f.statement);
+    const factionEntries = Object.values(state.factions);
+    const isDeepSkip = dayDelta >= 7 || parsedSpan.years >= 1 || factionEntries.length >= 2;
+    const factionSummary = isDeepSkip
+      ? factionEntries
+          .slice(0, 6)
+          .map((f) => `${f.name} (standing=${f.standing}, heat=${f.heat}/6, stance=${f.stance})`)
+      : [];
+    const activeCommitments = isDeepSkip
+      ? Array.from(state.commitments.values())
+          .filter((c) => c.status === "active")
+          .slice(0, 5)
+          .map((c) => `${c.actor}->${c.target}: ${c.promise}`)
+      : [];
+    const bondSummary = isDeepSkip
+      ? Object.values(state.pairBonds)
+          .slice(0, 5)
+          .map((b) => `${b.actorA}<->${b.actorB}(${b.stance}, tension=${b.tension})`)
+      : [];
 
     const continuityDirective = buildContinuityDirective(continuityMode, parsedSpan.years, lifespanProfile);
 
     const simPrompt =
       `You are an off-screen world simulator for "${card.identity.name}". ` +
-      `Given a time jump ("${desc}") and the player's downtime intent, simulate what realistically happens off-screen across factions, clocks, NPC agendas, and open threads. ` +
+      `Given a time jump ("${desc}") and the player's downtime intent, simulate what realistically happens off-screen across factions, clocks, NPC agendas, commitments, and open threads. ` +
       `${continuityDirective} ` +
       (calendarAnchor ? `${calendarAnchor.exactHint} ` : "") +
       `Return ONLY strict JSON:\n` +
-      `{"worldTimeLabel":"new in-world time string","location":"new or same location","presentNpcs":["names"],"clockDeltas":[{"clockId":"existing_id","delta":1,"reason":"why"}],"offscreenEvents":[{"statement":"concise event","public":true,"entities":["name"]}],"openingBeat":"1-2 sentence concrete opening sensory hook for the new scene"}\n` +
-      `Rules: Keep clockDeltas grounded to existing clockIds (0-2 entries, delta 1-2). OffscreenEvents: 1-2 realistic developments (mark secret faction moves public:false). Match the story's language.`;
+      (isDeepSkip
+        ? `{"worldTimeLabel":"new in-world time string","location":"new or same location","presentNpcs":["names"],"clockDeltas":[{"clockId":"existing_id","delta":1,"reason":"why"}],"factionDeltas":[{"factionId":"existing_id","repDelta":0,"heatDelta":10,"reason":"why"}],"offscreenEvents":[{"statement":"concise event","public":true,"entities":["name"]}],"openingBeat":"1-2 sentence concrete opening sensory hook for the new scene"}\n` +
+          `Rules: Ground clockDeltas/factionDeltas strictly to existing IDs (0-3 entries). OffscreenEvents: 2-4 realistic causal developments across factions/agendas (mark secret moves public:false). Match the story's language.`
+        : `{"worldTimeLabel":"new in-world time string","location":"new or same location","presentNpcs":["names"],"clockDeltas":[{"clockId":"existing_id","delta":1,"reason":"why"}],"offscreenEvents":[{"statement":"concise event","public":true,"entities":["name"]}],"openingBeat":"1-2 sentence concrete opening sensory hook for the new scene"}\n` +
+          `Rules: Keep clockDeltas grounded to existing clockIds (0-2 entries, delta 1-2). OffscreenEvents: 1-2 realistic developments (mark secret faction moves public:false). Match the story's language.`);
 
     const simInput =
       `Current time: ${state.worldTimeLabel || "unset"} | Location: ${state.location || "unset"} | Present: ${state.presentNpcs.join(", ") || "none"}\n` +
@@ -1833,11 +1856,14 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
       (calendarAnchor ? `Authoritative target year: ${calendarAnchor.targetEraLabel ?? calendarAnchor.targetYear}\n` : "") +
       (playerPlan ? `Player downtime activity: ${playerPlan}\n` : "") +
       (activeClocks.length ? `Active clocks: ${activeClocks.join("; ")}\n` : "") +
+      (factionSummary.length ? `Factions: ${factionSummary.join("; ")}\n` : "") +
       (activeAgendas.length ? `Active NPC agendas: ${activeAgendas.join("; ")}\n` : "") +
+      (activeCommitments.length ? `Active commitments: ${activeCommitments.join("; ")}\n` : "") +
+      (bondSummary.length ? `NPC pair bonds: ${bondSummary.join("; ")}\n` : "") +
       (openHooks.length ? `Open foresights: ${openHooks.join("; ")}\n` : "") +
       (recentFacts.length ? `Recent facts: ${recentFacts.join(" | ")}\n` : "");
 
-    const task = beginGuardedLlmTask(rt, ctx, `正在推演「${desc}」期间的世界变化…`);
+    const task = beginGuardedLlmTask(rt, ctx, isDeepSkip ? `正在深度推演「${desc}」期间的各方势力与幕后变动…` : `正在推演「${desc}」期间的世界变化…`);
     simTask = task;
     let simFailed = false;
     try {
@@ -1845,7 +1871,7 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
       const raw = await completeWithRegistry(ctx, targetModel, {
         systemPrompt: simPrompt,
         userPrompt: simInput,
-        maxTokens: 600,
+        maxTokens: isDeepSkip ? 1600 : 600,
         signal: task.signal,
       });
       sim = extractJsonObject<DowntimeSimResult>(raw);
@@ -1884,6 +1910,9 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
       sim.location ? `📍 新地点：${sim.location}${sim.presentNpcs?.length ? `（在场：${sim.presentNpcs.join("、")}）` : ""}` : null,
       sim.clockDeltas?.length
         ? `⏳ 时钟推进：${sim.clockDeltas.map((c) => `${state.clocks[c.clockId]?.label ?? c.clockId} +${c.delta}${c.reason ? `（${c.reason}）` : ""}`).join("；")}`
+        : null,
+      sim.factionDeltas?.length
+        ? `🏛 势力变动：${sim.factionDeltas.map((f) => `${state.factions[f.factionId]?.name ?? f.factionId} ${[f.repDelta ? `声望${f.repDelta > 0 ? "+" : ""}${f.repDelta}` : "", f.heatDelta ? `警戒${f.heatDelta > 0 ? "+" : ""}${f.heatDelta}` : ""].filter(Boolean).join("/")}${f.reason ? `（${f.reason}）` : ""}`).join("；")}`
         : null,
       ...(sim.offscreenEvents ?? []).map((e) => `${e.public === false ? "🔒 幕后暗流" : "📰 世界变动"}：${e.statement}`),
       sim.openingBeat ? `🎬 切入镜头：${sim.openingBeat}` : null,
@@ -1944,8 +1973,28 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
     }
   }
 
+  if (sim?.factionDeltas) {
+    for (const fd of sim.factionDeltas.slice(0, 4)) {
+      const existing = state.factions[fd.factionId];
+      if (!existing) continue;
+      const repDelta = typeof fd.repDelta === "number" && Number.isFinite(fd.repDelta) ? Math.max(-30, Math.min(30, Math.round(fd.repDelta))) : 0;
+      const heatDelta = typeof fd.heatDelta === "number" && Number.isFinite(fd.heatDelta) ? Math.max(-2, Math.min(3, Math.round(fd.heatDelta))) : 0;
+      if (repDelta === 0 && heatDelta === 0) continue;
+      rt.commitTx({
+        kind: "faction_upsert",
+        faction: {
+          ...existing,
+          standing: Math.max(-100, Math.min(100, existing.standing + repDelta)),
+          heat: Math.max(0, Math.min(6, existing.heat + heatDelta)),
+          note: fd.reason ? fd.reason.slice(0, 80) : existing.note,
+          updatedTurn: state.turn,
+        },
+      });
+    }
+  }
+
   if (sim?.offscreenEvents) {
-    for (const ev of sim.offscreenEvents.slice(0, 3)) {
+    for (const ev of sim.offscreenEvents.slice(0, 4)) {
       if (!ev?.statement?.trim()) continue;
       rt.commitTx({
         kind: "fact_add",
@@ -2182,10 +2231,64 @@ export async function actionAnalyzeCard(rt: RpRuntimeHandle, ctx: PiExtensionCon
     return;
   }
 
-  const task = beginGuardedLlmTask(rt, ctx, `正在对「${card.identity.name}」执行 7 维深度建档…`);
+  const isGiantCard = (card.frozen.description || "").length > 60_000;
+  if (isGiantCard) {
+    const modePick = await ctx.ui.select(
+      `✨ 检测到长篇巨卡（${Math.round((card.frozen.description || "").length / 1000)}K 字），将启用多卷并发深度建档`,
+      [
+        "⚡ 后台异步建档（立即继续游玩，完成后自动落盘并提示）",
+        "🔍 前台等待建档（完成后预览并手动确认）",
+      ],
+    );
+    if (!modePick) return;
+    if (modePick.startsWith("⚡")) {
+      const startSlug = state.cardSlug;
+      const startWorldDir = state.worldDir;
+      const sidecarKey = state.sidecarModel;
+      ctx.ui.notify("⚡ 已在后台启动多卷并发深度建档，你可以直接继续游玩，完成后会自动通知。", "info");
+      void analyzeGiantCardMultiPass(ctx, card, sidecarKey)
+        .then((bgRes) => {
+          if (!bgRes) {
+            ctx.ui.notify("后台多卷建档未能解析结构化结果，可稍后重试。", "warning");
+            return;
+          }
+          const { profile: bgProfile, initialStats: bgStats } = bgRes;
+          applyAnalyzedProfileToCard(card, bgProfile, true, bgStats);
+          if (startWorldDir) {
+            try {
+              saveUpdatedCard(startWorldDir, card);
+            } catch {
+              // ignore disk write failure in background
+            }
+          }
+          const cur = rt.getState();
+          if (cur.active && cur.cardSlug === startSlug) {
+            hydrateWorldProfileAndVariables(rt, card, "llm_analyze");
+            rt.reloadRuntime(ctx);
+            rt.refreshHud(ctx);
+          }
+          ctx.ui.notify(
+            `✅ 后台多卷建档已完成并永久缓存（${bgStats.length} 项变量 · ${bgProfile.suggestedCfsmAxes.length} 条心态轴 · ${bgProfile.initialFacts?.length ?? 0} 条事实）。`,
+            "info",
+          );
+        })
+        .catch((err) => {
+          ctx.ui.notify(`后台多卷建档失败：${(err as Error).message}`, "warning");
+        });
+      return;
+    }
+  }
+
+  const task = beginGuardedLlmTask(
+    rt,
+    ctx,
+    isGiantCard ? "正在执行多卷并发 7 维深度建档…" : "正在执行 7 维深度建档…",
+  );
   let res;
   try {
-    res = await analyzeCardWithModel(task.guardedCtx, card, state.sidecarModel);
+    res = isGiantCard
+      ? await analyzeGiantCardMultiPass(task.guardedCtx, card, state.sidecarModel)
+      : await analyzeCardWithModel(task.guardedCtx, card, state.sidecarModel);
   } catch (err) {
     ctx.ui.notify(`智能建档失败：${(err as Error).message}`, "error");
     return;
@@ -2250,6 +2353,88 @@ export async function actionAnalyzeCard(rt: RpRuntimeHandle, ctx: PiExtensionCon
   rt.reloadRuntime(ctx);
   rt.refreshHud(ctx);
   ctx.ui.notify(`✅ 已完成「${card.identity.name}」7 维深度建档并永久缓存，后续开局 <2ms 复用！`, "info");
+}
+
+/** Sleep-time Memory Consolidator & Contradiction Auditor (`/rp consolidate` & 🧠 记忆设定). */
+export async function actionConsolidateMemory(rt: RpRuntimeHandle, ctx: PiExtensionContext): Promise<void> {
+  const state = rt.getState();
+  if (!state.active) {
+    ctx.ui.notify("当前会话未开启角色扮演模式。", "info");
+    return;
+  }
+  const activeFacts = getActiveFacts(state);
+  const openHooks = Array.from(state.foresights.values()).filter((h) => h.status === "open");
+  if (activeFacts.length + openHooks.length < 2) {
+    ctx.ui.notify("当前活跃事实与未回收伏笔少于 2 条，暂不需要整理。", "info");
+    return;
+  }
+  if (!canCompleteWithRegistry(ctx)) {
+    ctx.ui.notify("当前环境不支持模型调用，无法执行记忆整理。", "warning");
+    return;
+  }
+
+  const task = beginGuardedLlmTask(rt, ctx, "正在审计长期事实、伏笔与记忆书一致性…");
+  let plan;
+  try {
+    plan = await runMemoryConsolidator(task.guardedCtx, state, state.sidecarModel);
+  } catch (err) {
+    ctx.ui.notify(`记忆整理失败：${(err as Error).message}`, "warning");
+    return;
+  } finally {
+    task.cleanup();
+  }
+  if (!task.isStillValid()) {
+    ctx.ui.notify("会话或分支已变更，已放弃过期整理结果。", "warning");
+    return;
+  }
+
+  if (plan.supersededFacts.length === 0 && plan.paidOffHooks.length === 0 && plan.contradictions.length === 0) {
+    ctx.ui.notify("✅ 账本状态很干净，未发现过期事实、漏标伏笔或明显矛盾。", "info");
+    return;
+  }
+
+  const lines: string[] = [];
+  if (plan.supersededFacts.length > 0) {
+    lines.push(`🧹 可标记失效的旧事实 (${plan.supersededFacts.length})：`);
+    for (const f of plan.supersededFacts.slice(0, 6)) {
+      const orig = state.facts.get(f.factId)?.statement ?? f.factId;
+      lines.push(`  • ${orig.slice(0, 32)} → ${f.reason}`);
+    }
+  }
+  if (plan.paidOffHooks.length > 0) {
+    lines.push(`✅ 可勾销的已回收伏笔 (${plan.paidOffHooks.length})：`);
+    for (const h of plan.paidOffHooks.slice(0, 6)) {
+      const orig = state.foresights.get(h.hookId)?.summary ?? h.hookId;
+      lines.push(`  • ${orig.slice(0, 32)} → ${h.reason}`);
+    }
+  }
+  if (plan.contradictions.length > 0) {
+    lines.push(`⚠ 发现疑似设定/事实矛盾 (${plan.contradictions.length}，供人工核对)：`);
+    for (const c of plan.contradictions) {
+      lines.push(`  • ${c.summary}`);
+    }
+  }
+
+  if (plan.supersededFacts.length === 0 && plan.paidOffHooks.length === 0) {
+    await ctx.ui.select("⚠ 记忆审计发现潜在矛盾", [...lines, "← 关闭"]);
+    return;
+  }
+
+  const ok = await ctx.ui.confirm("确认应用本次记忆整理？（全部支持一键撤销）", lines.join("\n"));
+  if (!ok) {
+    ctx.ui.notify("已取消应用记忆整理。", "info");
+    return;
+  }
+  if (!task.isStillValid()) {
+    ctx.ui.notify("会话或分支已变更，已取消写入整理结果。", "warning");
+    return;
+  }
+  const applied = applyConsolidationPlan(plan, rt.getState(), (tx) => rt.commitTx(tx));
+  rt.refreshHud(ctx);
+  ctx.ui.notify(
+    `✅ 记忆整理完成：已失效旧事实 ${applied.invalidatedFacts} 条 · 勾销伏笔 ${applied.resolvedHooks} 条。`,
+    "info",
+  );
 }
 
 

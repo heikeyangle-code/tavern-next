@@ -21,6 +21,7 @@ import {
   actionToggleAntiGodmoding,
   actionBookmarkGoto,
   actionBookmarkSave,
+  actionConsolidateMemory,
   actionContinue,
   actionDirectorNote,
   actionExitRp,
@@ -96,6 +97,7 @@ const SUBCOMMANDS: Array<{ value: string; description: string }> = [
   { value: "act", description: "生成 3 个符合当下情境的行动建议" },
   { value: "recap", description: "即时生成前情提要与当前局势摘要" },
   { value: "summarize", description: "将较早楼层归档为记忆书章节并隐藏" },
+  { value: "consolidate", description: "后台审计长期事实去重、勾销已回收伏笔与排查矛盾" },
   { value: "loregen", description: "从最近对话一键生成世界书条目" },
   { value: "analyze", description: "一键 AI 深度建档（提取初态与防剧透门禁）" },
   { value: "note", description: "管理导演指令" },
@@ -131,6 +133,7 @@ export function makeDashboardRuntime(rt: RpRuntimeHandle): DashboardRuntime {
     skipScene: (ctx) => actionSkipMontage(rt, ctx, ""),
     recapStory: (ctx) => actionRecap(rt, ctx),
     summarizeOldFloors: (ctx) => actionSummarizeOldFloors(rt, ctx, ""),
+    consolidateMemory: (ctx) => actionConsolidateMemory(rt, ctx),
     generateLoreEntry: (ctx) => actionGenerateLoreEntry(rt, ctx, ""),
     analyzeCard: (ctx) => actionAnalyzeCard(rt, ctx),
     switchPersona: (ctx) => openPersonaHub(rt, ctx),
@@ -414,6 +417,9 @@ export function registerRpCommands(pi: PiExtensionAPI, rt: RpRuntimeHandle): voi
         case "summarize":
         case "archive":
           await actionSummarizeOldFloors(rt, ctx, rest);
+          return;
+        case "consolidate":
+          await actionConsolidateMemory(rt, ctx);
           return;
         case "loregen":
         case "lore-add":
