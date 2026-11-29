@@ -195,13 +195,25 @@ export function selectFactionPressures(state: SessionRpState): FactionStanding[]
 }
 
 /** Format lightweight pure-text tactical encounter frame when an encounter is active. */
-export function formatEncounterFrame(enc: ActiveEncounter | null): string | null {
+export function formatEncounterFrame(enc: ActiveEncounter | null, conditions?: SessionRpState["conditions"]): string | null {
   if (!enc) return null;
   const lines = [
     `<rp_encounter>`,
     `Active Encounter: ${enc.title} (Round ${enc.round}) | Stakes: ${enc.stakes || "survive / prevail"}`,
     ...(enc.combatants.length > 0
-      ? [`Positions & Status: ${enc.combatants.map((c) => `${c.name}[${c.position || "engaged"}${c.status ? ` · ${c.status}` : ""}]`).join(" | ")}`]
+      ? [
+          `Positions & Status: ${enc.combatants
+            .map((c) => {
+              const conds = conditions
+                ? Object.values(conditions)
+                    .filter((cd) => cd.actorId.toLowerCase() === c.name.toLowerCase())
+                    .map((cd) => cd.label)
+                : [];
+              const merged = [c.status, ...conds].filter(Boolean).join(", ");
+              return `${c.name}[${c.position || "engaged"}${merged ? ` · ${merged}` : ""}]`;
+            })
+            .join(" | ")}`,
+        ]
       : []),
     `Keep action crisp with clear position, effect, and cost (update \`encounter:\` or \`encounter_end\` in [[RP_DELTA]]).`,
     `</rp_encounter>`,

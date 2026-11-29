@@ -1217,7 +1217,7 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["search", "list", "read"], description: "'search' (default), 'list', or 'read'" },
+        action: { type: "string", enum: ["search", "list", "read", "state"], description: "'search' (default), 'list', 'read', or 'state' (inspect full off-screen factions/agendas/bonds/commitments/clocks/clues)" },
         query: { type: "string", description: "Keywords or entry title (for search/read)" },
         offset: { type: "number", description: "List/read offset (default 0)" },
         limit: { type: "number", description: "Max list titles (default 30, max 100)" },
@@ -1248,7 +1248,7 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
       if (!state.active || !card) {
         return { isError: true, content: [{ type: "text", text: "RP mode is not active." }], details: undefined };
       }
-      const action = params.action === "list" || params.action === "read" ? params.action : "search";
+      const action = params.action === "list" || params.action === "read" || params.action === "state" ? params.action : "search";
       const query = String(params.query ?? "").trim();
       const registry = buildEntityRegistry({ card, extraCastCards: rt.getExtraCastCards(), state });
       const allLore = getAllLoreEntries(rt);
@@ -1256,6 +1256,50 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
       const visibleLore = allLore.filter(
         (e) => (state.loreOverrides[e.id] ?? e.enabled) && e.content.trim().length > 0 && evaluateGate(e.gate, state, registry),
       );
+
+      // Mode S: Full off-screen & ledger state inspection (`state`) — O(1) access to all 22+ subsystems
+      if (action === "state") {
+        const qLow = query.toLowerCase();
+        const matchQ = (txt: string) => !qLow || txt.toLowerCase().includes(qLow);
+        const sections: string[] = [];
+
+        const facs = Object.values(state.factions).filter((f) => matchQ(`${f.name} ${f.stance} ${f.note ?? ""}`));
+        if (facs.length > 0) {
+          sections.push("## Factions\n" + facs.map((f) => `- ${f.name}: standing=${f.standing}, heat=${f.heat}/6, stance=${f.stance}${f.note ? ` (${f.note})` : ""}`).join("\n"));
+        }
+        const agendas = Object.values(state.npcAgendas).filter((a) => matchQ(`${a.actorId} ${a.goal} ${a.currentActivity}`));
+        if (agendas.length > 0) {
+          sections.push("## Off-Screen NPC Agendas\n" + agendas.map((a) => `- ${a.actorId}: ${a.goal} | ${a.currentActivity}${a.etaTurns != null ? ` (ETA:${a.etaTurns}t)` : ""}`).join("\n"));
+        }
+        const bonds = Object.values(state.pairBonds).filter((b) => matchQ(`${b.actorA} ${b.actorB} ${b.stance} ${b.note}`));
+        if (bonds.length > 0) {
+          sections.push("## NPC Pair Bonds\n" + bonds.map((b) => `- ${b.actorA} <-> ${b.actorB}: ${b.stance} (tension ${b.tension}) ${b.note}`).join("\n"));
+        }
+        const commits = Array.from(state.commitments.values()).filter((c) => c.status === "active" && matchQ(`${c.actor} ${c.target} ${c.promise}`));
+        if (commits.length > 0) {
+          sections.push("## Active Commitments\n" + commits.map((c) => `- [${c.id}] ${c.actor} -> ${c.target}: ${c.promise}`).join("\n"));
+        }
+        const echoes = Array.from(state.consequences.values()).filter((e) => e.status === "pending" && matchQ(`${e.choice} ${e.consequence}`));
+        if (echoes.length > 0) {
+          sections.push("## Pending Consequence Echoes\n" + echoes.map((e) => `- [${e.id} | ${e.weight}] ${e.choice} -> ${e.consequence}`).join("\n"));
+        }
+        const clues = Array.from(state.facts.values()).filter((f) => f.validUntilTurn === null && (f.statement.startsWith("[线索]") || f.entities.includes("线索")) && matchQ(f.statement));
+        if (clues.length > 0) {
+          sections.push("## Mystery Clues\n" + clues.map((c) => `- [${c.id} | T${c.validFromTurn}] ${c.statement}`).join("\n"));
+        }
+        const routes = Object.values(state.locationGraph).filter((r) => matchQ(`${r.from} ${r.to} ${r.travelNote ?? ""}`));
+        if (routes.length > 0) {
+          sections.push("## Known Routes\n" + routes.slice(0, 20).map((r) => `- ${r.from} <-> ${r.to}${r.travelNote ? ` (${r.travelNote})` : ""}`).join("\n"));
+        }
+        const conds = Object.values(state.conditions).filter((c) => matchQ(`${c.actorId} ${c.label}`));
+        if (conds.length > 0) {
+          sections.push("## Active Conditions\n" + conds.map((c) => `- ${c.actorId}: ${c.label}${c.remainingTurns != null ? ` (${c.remainingTurns}t)` : ""}`).join("\n"));
+        }
+        return {
+          content: [{ type: "text", text: sections.length > 0 ? sections.join("\n\n") : `No world state entries matched "${query}".` }],
+          details: { mode: "state", loreCount: 0, factCount: clues.length },
+        };
+      }
 
       // Mode A: Paginated title directory (`list`) ported from dsh-tavern worldbook-files.js
       if (action === "list") {

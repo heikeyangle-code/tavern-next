@@ -161,3 +161,63 @@ test("v8-3: Epistemic Projection (PCView vs DirectorView), Causal Bus & Persona 
   const z3 = buildZone3TransientTail({ card, state: st, recalledLore: [], recentText: "客栈" });
   assert.ok(z3.includes("<rp_persona_disguise>") && z3.includes("周掌柜"), "Zone 3 injects active Persona v2 disguise");
 });
+
+test("v8-4: Salience Director MMR diversity, clue: shorthand, broken-commitment ripple & encounter condition projection", async () => {
+  const { selectSalientDramaBeats } = await import("../src/context/salience-director.js");
+  const { formatEncounterFrame } = await import("../src/engine/world-sim.js");
+
+  const st = createInitialRpState();
+  st.active = true;
+  st.turn = 12;
+  st.location = "寒鸦关";
+  st.presentNpcs = ["林清雪"];
+  st.sceneTension = 8;
+
+  // 4 consequence echoes + 1 dice crit + 1 full clock -> MMR maxPerSource=2 guarantees dice crit & clock both make Top-4
+  const res = selectSalientDramaBeats({
+    candidates: [
+      { id: "e1", source: "consequence", entities: ["林清雪"], urgency: 7, renderedLine: "echo1" },
+      { id: "e2", source: "consequence", entities: ["林清雪"], urgency: 7, renderedLine: "echo2" },
+      { id: "e3", source: "consequence", entities: ["林清雪"], urgency: 7, renderedLine: "echo3" },
+      { id: "e4", source: "consequence", entities: ["林清雪"], urgency: 7, renderedLine: "echo4" },
+      { id: "d1", source: "dice_crit", entities: [], urgency: 10, renderedLine: "crit_hit" },
+      { id: "c1", source: "clock", entities: [], urgency: 9.5, renderedLine: "clock_full" },
+    ],
+    state: st,
+    register: "tactical_crisis",
+    recentText: "寒鸦关",
+    maxBeats: 4,
+    maxPerSource: 2,
+  });
+  assert.ok(res.beats.includes("crit_hit"), "Dice crit must not be starved by consequence echoes");
+  assert.ok(res.beats.includes("clock_full"), "Full clock must not be starved");
+  assert.equal(res.beats.filter((b) => b.startsWith("echo")).length, 2, "MMR caps per-source to 2");
+
+  // clue: shorthand in inline-delta
+  const clueDelta = parseAndValidateInlineDelta("clue: 账本缺页有朱砂指纹 | 指向北镇抚司", st);
+  assert.equal(clueDelta.txs.length, 1);
+  assert.equal(clueDelta.txs[0]!.kind, "fact_add");
+
+  // Broken commitment full causal ripple
+  const brokenDerived = evaluateCausalCascades({
+    tx: {
+      kind: "commitment_upsert",
+      commitment: { id: "cm1", actor: "主角", target: "林清雪", promise: "子时交出账本", createdTurn: 5, status: "broken" },
+    },
+    prevLocation: "寒鸦关",
+    state: st,
+  });
+  assert.ok(brokenDerived.some((t) => t.kind === "consequence_upsert"), "Broken commitment spawns consequence echo");
+  assert.ok(brokenDerived.some((t) => t.kind === "belief_update"), "Broken commitment spawns betrayed belief");
+
+  // Physical condition projection into encounter frame
+  applyRpTx(st, {
+    kind: "condition_upsert",
+    condition: { id: "c_bleed", actorId: "林清雪", label: "左臂负伤", remainingTurns: 3, appliedTurn: 12 },
+  });
+  const encText = formatEncounterFrame(
+    { title: "城门突围", stakes: "守住密信", round: 2, combatants: [{ name: "林清雪", position: "城楼" }], startedTurn: 11 },
+    st.conditions,
+  );
+  assert.ok(encText && encText.includes("左臂负伤"), "Encounter frame projects active mechanical conditions");
+});

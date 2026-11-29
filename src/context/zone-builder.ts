@@ -19,6 +19,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { selectSalientDramaBeats, type SalienceCandidate } from "./salience-director.js";
 import type {
   CompiledCard,
   CompiledLoreEntry,
@@ -700,13 +701,57 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
       `[FACTION PRESSURE] ${fac.name} (standing ${fac.standing}, heat ${fac.heat}/6${fac.note ? `, ${fac.note}` : ""}) — let faction agents, rumors, or scrutiny press in organically.`,
     );
   }
-  if (dramaBeats.length > 0) {
+  // Unified Salience-Ranked Drama Director: prevents any single ledger from starving critical beats
+  const salienceCandidates: SalienceCandidate[] = dramaBeats.map((line, i) => {
+    const source: SalienceCandidate["source"] =
+      line.startsWith("[DICE ") ? "dice_crit"
+      : line.startsWith("[CLOCK FULL") ? "clock"
+      : line.startsWith("[STORYLET") ? "storylet"
+      : line.startsWith("[OFF-SCREEN AGENDA") ? "agenda"
+      : line.startsWith("[COMMITMENT DUE") ? "commitment"
+      : line.startsWith("[CONSEQUENCE ECHO") ? "consequence"
+      : line.startsWith("[FORESIGHT DUE") ? "foresight"
+      : line.startsWith("[FACTION PRESSURE") ? "faction"
+      : "bond";
+    const urgency =
+      source === "dice_crit" ? 10
+      : source === "clock" ? 9.5
+      : line.startsWith("[STORYLET id=") ? 9.0
+      : source === "agenda" ? 8.5
+      : source === "commitment" ? 8.2
+      : source === "faction" ? 8.0
+      : source === "bond" ? 7.5
+      : source === "consequence" ? 7.0
+      : source === "foresight" ? 6.5
+      : 6.2;
+    const idMatch = /id="([^"]+)"/.exec(line);
+    const agMatch = /^\[OFF-SCREEN AGENDA MATURED\]\s+([^\s]+)/.exec(line);
+    return {
+      id: idMatch?.[1] ?? `beat_${i}`,
+      source,
+      entities: registry ? registry.scanEntities(line) : [],
+      urgency,
+      renderedLine: line,
+      dedupId: source === "foresight" ? idMatch?.[1] : source === "agenda" ? agMatch?.[1] : undefined,
+    };
+  });
+  const sceneRegisterForDirector = classifySceneRegister(state, recentText);
+  const salientResult = selectSalientDramaBeats({
+    candidates: salienceCandidates,
+    state,
+    register: sceneRegisterForDirector,
+    recentText,
+    registry,
+    maxBeats: 6,
+    maxPerSource: 2,
+  });
+  if (salientResult.beats.length > 0) {
     pushSection(
-      `<rp_drama_beat>\nActive world-state triggers to weave naturally into this turn:\n${dramaBeats.slice(0, 6).map((b) => `- ${b}`).join("\n")}\n</rp_drama_beat>`,
+      `<rp_drama_beat>\nActive world-state triggers to weave naturally into this turn (salience-ranked):\n${salientResult.beats.map((b) => `- ${b}`).join("\n")}\n</rp_drama_beat>`,
       1,
     );
   }
-  const encFrame = formatEncounterFrame(state.encounter);
+  const encFrame = formatEncounterFrame(state.encounter, state.conditions);
   if (encFrame) {
     pushSection(encFrame, 1);
   }

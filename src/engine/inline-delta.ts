@@ -271,6 +271,30 @@ export function parseAndValidateInlineDelta(
       continue;
     }
 
+    if (key === "clue" || key === "evidence") {
+      // Lightweight Mystery Clue Deduction entry (stored as tagged bi-temporal fact with [线索] prefix)
+      const [clueText, linkPart] = val.split("|").map((s) => s.trim());
+      if (!clueText) continue;
+      const clueEnts = registry
+        ? registry.extractEntitiesFromText(`${clueText} ${linkPart ?? ""}`, state.presentNpcs, 6)
+        : state.presentNpcs.slice(0, 4);
+      if (!clueEnts.includes("线索")) clueEnts.unshift("线索");
+      const id = `clue_t${state.turn}_d${txs.length}`;
+      txs.push({
+        kind: "fact_add",
+        fact: {
+          id,
+          statement: `[线索] ${clueText}${linkPart ? `（指向：${linkPart}）` : ""}`,
+          entities: clueEnts.slice(0, 6),
+          witnessIds: "public",
+          validFromTurn: state.turn,
+          validUntilTurn: null,
+        },
+      });
+      applied.push(`clue:${clueText.slice(0, 16)}`);
+      continue;
+    }
+
     if (key === "fact") {
       let statement = val;
       let witnessIds: "public" | string[] = "public";
