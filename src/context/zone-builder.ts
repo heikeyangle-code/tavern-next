@@ -1113,14 +1113,6 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
     );
   }
 
-  // 4c. Optional End-of-Turn Immersive CYOA Choices (default OFF; zero Zone 1 KV-Cache mutation)
-  if (state.cyoaChoices) {
-    pushSection(
-      `<rp_cyoa_cue>\nAt the very end of your visible narrative prose (and BEFORE [[RP_DELTA]], if used), append a compact action-options block headed by \`---\` and \`**行动选项**\` with 3–4 meaningfully distinct, grounded in-character choices the player could take next (numbered \`1.\`–\`4.\`).\n- Ensure each option reflects a genuinely different stance or risk/reward trade-off (e.g., direct/bold, observant/investigative, social/persuasive, cautious/unconventional) grounded in the current scene's physical affordances and NPCs — avoid homogenized or redundant safe options.\n- Keep each option concise (1 short line in the player's language) and preserve full player agency (these are optional prompts; the player remains free to type any custom action).\n</rp_cyoa_cue>`,
-      1,
-    );
-  }
-
   // 5. Preset Zone 3 tail prompts (sorted by depth desc)
   if (preset && preset.zone3Prompts.length > 0) {
     for (const p of preset.zone3Prompts) {
@@ -1135,6 +1127,14 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   }
   if (card.tailInstructions.postHistoryInstructions.trim()) {
     pushSection(evaluateMacros(card.tailInstructions.postHistoryInstructions, macroCtx).trim(), 1);
+  }
+
+  // 7. Optional End-of-Turn Immersive CYOA Choices (placed LAST for highest recency so it overrides preset/card "prose-only / no-options" rules when explicitly enabled by the player; zero Zone 1 KV-Cache mutation)
+  if (state.cyoaChoices) {
+    pushSection(
+      `<rp_cyoa_cue>\n[USER-ENABLED OVERRIDE — MANDATORY THIS TURN]\nThe player explicitly enabled CYOA action options. This overrides any generic "prose-only / no choices / no menus" rule in the character card or preset.\nAt the very end of your visible narrative prose (and BEFORE [[RP_DELTA]], if used), you MUST append:\n\n---\n**行动选项**\n1. （直接/果断路线，1句简短行动）\n2. （观察/调查路线，1句简短行动）\n3. （交涉/话术路线，1句简短行动）\n4. （谨慎/另辟蹊径路线，可选）\n\n- Ground every option in the current scene's concrete people, objects, and stakes; make the 3–4 stances genuinely distinct rather than redundant safe choices.\n- Write in the player's language, keep each option to 1 short line, and NEVER narrate the player picking one.\n</rp_cyoa_cue>`,
+      1,
+    );
   }
 
   const stats: Zone3BuildStats = {
