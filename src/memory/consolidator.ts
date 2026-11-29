@@ -47,7 +47,15 @@ export function buildConsolidationPrompt(state: SessionRpState): {
   eligibleFactCount: number;
   eligibleHookCount: number;
 } {
-  const activeFacts = getActiveFacts(state).slice(0, 40).reverse();
+  const allActiveFacts = getActiveFacts(state);
+  const newest40 = allActiveFacts.slice(0, 40);
+  const oldest20 = allActiveFacts.length > 40 ? allActiveFacts.slice(-20) : [];
+  const seenFactIds = new Set<string>();
+  const activeFacts = [...newest40, ...oldest20].filter((f) => {
+    if (seenFactIds.has(f.id)) return false;
+    seenFactIds.add(f.id);
+    return true;
+  }).reverse();
   const openHooks = Array.from(state.foresights.values())
     .filter((h) => h.status === "open")
     .slice(-20);

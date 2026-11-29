@@ -122,7 +122,7 @@ export function acScan(automaton: AhoCorasickAutomaton, text: string): AcMatch[]
  * while strictly enforcing word boundaries for English pronouns.
  */
 const PRONOUN_CUE_RE =
-  /(?:他们|她们|他|她|它|那人|对方|此人|那位|其人|那家伙|这位|这人)|\b(?:he|him|his|she|her|hers|they|them|their|it|its)\b/i;
+  /(?:他们|她们|(?<![其吉维利排])他(?!们)|她(?!们)|(?<!其)它|那人|对方|此人|那位|其人|那家伙|这位|这人)|\b(?:he|him|his|she|her|hers|they|them|their|it|its)\b/i;
 
 function extractMsgPlain(m: PiMessage): string {
   if (typeof m.content === "string") return m.content;
@@ -342,9 +342,8 @@ export function buildEntityRegistry(options: {
       if (Array.isArray(state.currentPersona.aliases)) {
         personaAliases.push(...state.currentPersona.aliases);
       }
-      if (state.currentPersona.disguise?.active && state.currentPersona.disguise.coverName?.trim()) {
-        personaAliases.push(state.currentPersona.disguise.coverName.trim());
-      }
+      // Keep disguise.coverName out of the true-name equivalence class so epistemic gates
+      // never treat knowledge of a cover identity as knowledge of the PC's true identity.
       registerEntity(state.currentPersona.name, personaAliases);
     }
     for (const npc of state.presentNpcs) registerEntity(npc, []);

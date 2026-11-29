@@ -431,6 +431,11 @@ export function compileCardKnowledgeIndex(
   for (const line of lines) {
     const trimmed = line.trim();
     if (XML_CLOSE_TAG_RE.test(trimmed)) {
+      pushChapter();
+      if (currentLevel > 1) {
+        currentLevel = 1;
+        currentTitle = currentVolume || "正文";
+      }
       charOffset += line.length + 1;
       continue;
     }
@@ -520,8 +525,20 @@ export function compileCardKnowledgeIndex(
       const body = chapterBodies[i] ?? "";
       const cost = estimateTokens(body);
       if (usedTokens + cost <= coreBudget || skeletonParts.length === 0) {
-        skeletonParts.push(`## ${ch.title}\n${body.slice(0, Math.min(body.length, coreBudget * 2))}`);
-        usedTokens += Math.min(cost, coreBudget);
+        let fittedBody = body;
+        const maxChapterTokens = Math.max(400, coreBudget - usedTokens);
+        if (cost > maxChapterTokens) {
+          let lo = 0;
+          let hi = body.length;
+          while (lo < hi) {
+            const mid = Math.ceil((lo + hi) / 2);
+            if (estimateTokens(body.slice(0, mid)) <= maxChapterTokens) lo = mid;
+            else hi = mid - 1;
+          }
+          fittedBody = body.slice(0, lo);
+        }
+        skeletonParts.push(`## ${ch.title}\n${fittedBody}`);
+        usedTokens += estimateTokens(fittedBody);
       } else {
         break;
       }

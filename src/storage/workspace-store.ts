@@ -59,14 +59,36 @@ function resolveInsideRoot(rootDir: string, ...segments: string[]): string {
   if (!target.startsWith(resolvedRoot + path.sep)) {
     throw new Error(`Path traversal rejected: ${target}`);
   }
+  try {
+    if (fs.existsSync(resolvedRoot)) {
+      const realRoot = fs.realpathSync(resolvedRoot);
+      let probe = target;
+      while (!fs.existsSync(probe) && probe !== resolvedRoot && probe !== path.dirname(probe)) {
+        probe = path.dirname(probe);
+      }
+      if (fs.existsSync(probe)) {
+        const realProbe = fs.realpathSync(probe);
+        if (realProbe !== realRoot && !realProbe.startsWith(realRoot + path.sep)) {
+          throw new Error(`Symlink escape rejected: ${target}`);
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("Symlink escape rejected")) throw err;
+  }
   return target;
 }
 
 function writeJson(filePath: string, data: unknown): void {
   ensureDir(path.dirname(filePath));
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 export function saveCompiledCard(options: {

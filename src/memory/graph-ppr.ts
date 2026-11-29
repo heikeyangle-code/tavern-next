@@ -18,6 +18,7 @@ import type {
 import { evaluateGate } from "../engine/gates.js";
 import { parseInlineRegexKey, isSafeRegexPattern } from "../parser/lore-compiler.js";
 import { estimateTokens, selectWithinTokenBudget } from "../context/token-budget.js";
+import { buildAhoCorasick, acScan } from "./entity-registry.js";
 import { getActiveFacts } from "./bitemporal.js";
 import { type Bm25Index, bm25Scores, buildBm25Index, tokenizeBigram } from "./bm25.js";
 import { getCachedSemanticRanking, reciprocalRankFusionN } from "./embedding.js";
@@ -264,7 +265,7 @@ function computeEntriesFingerprint(entries: CompiledLoreEntry[]): string {
   const h = crypto.createHash("sha1");
   for (const e of entries) {
     h.update(
-      `${e.id}|${e.revision ?? 1}|${e.title}|${e.keys.join(",")}|${e.entities.join(",")}|${Number(Boolean(e.preventRecursion ?? e.noGraphSpread))}|${e.content.length}|${e.content.slice(0, 48)}|${e.content.slice(-32)}\n`,
+      `${e.id}|${e.revision ?? 1}|${e.title}|${e.keys.join(",")}|${e.entities.join(",")}|${Number(Boolean(e.preventRecursion ?? e.noGraphSpread))}|${e.content}\n`,
     );
   }
   return h.digest("hex");
@@ -300,18 +301,13 @@ function getOrBuildLoreCorpus(entries: CompiledLoreEntry[]): CachedLoreCorpus {
     });
   }
 
-  const entityList = Array.from(allCorpusEntities);
+  const entityPairs = Array.from(allCorpusEntities).map((ent) => ({ pattern: ent, canonical: ent }));
+  const ac = entityPairs.length > 0 ? buildAhoCorasick(entityPairs) : null;
   for (const e of entries) {
     const preventOut = e.preventRecursion ?? e.noGraphSpread;
-    if (preventOut) continue;
+    if (preventOut || !ac) continue;
     const item = byId.get(e.id)!;
-    const matched: string[] = [];
-    for (const ent of entityList) {
-      if (item.lowerContent.includes(ent)) {
-        matched.push(ent);
-      }
-    }
-    item.matchedCorpusEntities = matched;
+    item.matchedCorpusEntities = Array.from(new Set(acScan(ac, item.lowerContent).map((m) => m.canonical)));
   }
 
   const bm25 = buildBm25Index(docs);
@@ -843,8 +839,8 @@ export function recallLoreWithGraphPpr(options: {
     const totalScore =
       directComponent +
       pprEffective * 6 +
-      bm25 * 1.2 +
-      semSim * 10 +
+      Math.min(bm25, 10) * 0.4 +
+      semSim * 8 +
       rrfBoost +
       scopeBoost;
 

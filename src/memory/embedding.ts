@@ -50,7 +50,14 @@ export function saveVectorCacheToDisk(filePath = getDefaultCachePath()): void {
       obj[k] = Array.from(vec);
       if (++count >= MAX_CACHE_ENTRIES) break;
     }
-    fs.writeFileSync(filePath, JSON.stringify(obj), "utf8");
+    const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(obj), "utf8");
+      fs.renameSync(tmpPath, filePath);
+    } catch (e) {
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+      throw e;
+    }
   } catch {
     // Non-fatal
   }
@@ -179,7 +186,7 @@ export async function rankWithAsyncQueryEmbedding(
   const endpoint = config.endpoint.trim();
   const model = config.model.trim();
   const minSimilarity = options.minSimilarity ?? 0.30;
-  const timeoutMs = options.timeoutMs ?? 280;
+  const timeoutMs = options.timeoutMs ?? 800;
 
   // Collect cached document vectors first — if none are warm, bail out with 0ms network cost
   const cachedDocs: Array<{ index: number; vec: Float32Array }> = [];

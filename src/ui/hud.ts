@@ -162,20 +162,20 @@ export function buildHudRawLines(
   const activeFlagNames = Object.entries(state.flags).filter(([, v]) => Boolean(v)).map(([k]) => k);
   const activeDisguise = state.currentPersona.disguise?.active ? state.currentPersona.disguise : null;
   const metaParts = [
+    getSidecarFailed(state) ? "⚠同步" : null,
     activeDisguise ? `🎭${activeDisguise.coverName}(${state.currentPersona.name})` : `扮演:${state.currentPersona.name}`,
+    xray && xray.blindSpotCount > 0 ? `🔒盲区:${xray.blindSpotCount}` : null,
     state.encounter ? `⚔R${state.encounter.round}` : null,
     `节奏:${PACING_LABEL[state.pacingMode]}`,
     openHooks > 0 ? `伏笔:${openHooks}` : null,
     state.memoryBooks.size > 0 ? `记忆书:${state.memoryBooks.size}` : null,
-    xray && xray.blindSpotCount > 0 ? `🔒盲区:${xray.blindSpotCount}` : null,
     state.activeCharacters.length > 1 ? `共演:${state.activeCharacters.length}卡` : null,
     state.innerMonologue ? "💭内心戏" : null,
-    getSidecarFailed(state) ? "⚠同步" : null,
   ].filter(Boolean);
   lines.push(`│ ${metaParts.join(" · ")}`);
 
   if (activeFlagNames.length > 0) {
-    lines.push(`│ 🚩 状态  ${activeFlagNames.slice(0, 5).join(" · ")}${activeFlagNames.length > 5 ? ` (+${activeFlagNames.length - 5})` : ""}`);
+    lines.push(`│ 🚩 标记  ${activeFlagNames.slice(0, 5).join(" · ")}${activeFlagNames.length > 5 ? ` (+${activeFlagNames.length - 5})` : ""}`);
   }
 
   if (state.encounter) {
@@ -193,7 +193,7 @@ export function buildHudRawLines(
       .slice(0, 4)
       .map((c) => `${c.actorId === "player" ? state.currentPersona.name : c.actorId}:${c.label}${c.remainingTurns !== null ? `(${c.remainingTurns}轮)` : ""}`)
       .join(" · ");
-    lines.push(`│ ⚡ 状态  ${condText}${condList.length > 4 ? ` (+${condList.length - 4})` : ""}`);
+    lines.push(`│ ⚡ 效果  ${condText}${condList.length > 4 ? ` (+${condList.length - 4})` : ""}`);
   }
 
   // Recent dice roll result (shown for current/last turn)
@@ -356,7 +356,7 @@ export function renderRpHud(
         const footer = rawLines[rawLines.length - 1]!;
         const keptBody = rawLines.slice(0, MAX_MOBILE_FULL_LINES - 2);
         const hiddenCount = rawLines.length - keptBody.length - 1;
-        mobileLines = [...keptBody, `│ … 其余 ${hiddenCount} 项（/rp panel 查看）`, footer];
+        mobileLines = [...keptBody, `│ … 其余 ${hiddenCount} 项（点「世界面板」查看）`, footer];
       }
       const mobileClamped = mobileLines.map((l) => truncateDisplayLine(l, MOBILE_MAX_COLS));
       ctx.ui.setWidget("rp-hud", mobileClamped, { placement: "aboveEditor" });

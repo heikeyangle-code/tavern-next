@@ -207,7 +207,11 @@ export function parseTimeSpan(desc: string): ParsedTimeSpan {
     if (n && n > 0) days += Math.round(n * 90);
   }
 
-  const monthMatch = new RegExp(`(${NUM_TOKEN})\\s*(?:个?月|months?)(\\s*半)?`, "i").exec(text);
+  const relDateText = text.replace(
+    /(?:(?:\d{2,4}|[一二三四五六七八九零〇]{2,4})\s*年\s*)?(?:\d{1,2}|十[一二]?|[一二三四五六七八九])\s*月\s*(?:\d{1,2}|[一二三]?十[一二三四五六七八九]?|[一二三四五六七八九])\s*[日号](?!\s*(?:后|後|之后|之後|以后|以後|later|ahead))/gi,
+    " ",
+  );
+  const monthMatch = new RegExp(`(${NUM_TOKEN})\\s*(?:个?月|months?)(\\s*半)?`, "i").exec(relDateText);
   if (monthMatch) {
     const n = parseFlexNumber(monthMatch[1] ?? "");
     if (n && n > 0) {
@@ -231,7 +235,7 @@ export function parseTimeSpan(desc: string): ParsedTimeSpan {
     if (n && n > 0) days += Math.round(n * 7);
   }
 
-  const dayMatch = new RegExp(`(${NUM_TOKEN})\\s*(?:天|日|昼夜|days?)(\\s*半)?`, "i").exec(text);
+  const dayMatch = new RegExp(`(${NUM_TOKEN})\\s*(?:天|日|昼夜|days?)(\\s*半)?`, "i").exec(relDateText);
   if (dayMatch) {
     const n = parseFlexNumber(dayMatch[1] ?? "");
     if (n && n > 0) days += Math.round(n + (dayMatch[2] ? 0.5 : 0));

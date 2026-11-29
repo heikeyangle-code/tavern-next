@@ -35,7 +35,7 @@ import type {
 import { evaluateMacros, type MacroContext } from "../parser/macros.js";
 import { computeMessageFingerprint } from "../engine/state-replay.js";
 import { selectFactsForZone3 } from "../memory/bitemporal.js";
-import { evaluateGate, partitionEpistemicFacts } from "../engine/gates.js";
+import { evaluateGate, isFactVisibleToActor, partitionEpistemicFacts } from "../engine/gates.js";
 import { selectActiveForesights } from "../memory/foresight.js";
 import {
   formatEncounterFrame,
@@ -772,7 +772,7 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
     register: sceneRegisterForDirector,
     recentText,
     registry,
-    maxBeats: 6,
+    maxBeats: state.responseLength === "concise" ? 2 : state.responseLength === "standard" ? 4 : 6,
     maxPerSource: 2,
   });
   if (salientResult.beats.length > 0) {
@@ -868,7 +868,21 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   const activeFacts = selectFactsForZone3(state, recentText, 14, 12, registry);
   if (activeFacts.length > 0) {
     const epistemicActors = state.presentNpcs.length > 0 ? state.presentNpcs : (charName ? [charName] : []);
-    const { known, blindSpots } = partitionEpistemicFacts(activeFacts, epistemicActors, registry);
+    const rawPartition = partitionEpistemicFacts(activeFacts, epistemicActors, registry);
+    const personaName = state.currentPersona?.name?.trim() || "";
+    const known: typeof rawPartition.known = [];
+    const blindSpots = [...rawPartition.blindSpots];
+    for (const f of rawPartition.known) {
+      const playerKnows =
+        f.witnessIds === "public" ||
+        isFactVisibleToActor(f, "player", registry) ||
+        (Boolean(personaName) && isFactVisibleToActor(f, personaName, registry));
+      if (!playerKnows) {
+        blindSpots.push({ fact: f, ignorantNpcs: ["Player"] });
+      } else {
+        known.push(f);
+      }
+    }
     xrayKnownFactCount = known.length;
     xrayBlindSpotCount = blindSpots.length;
     if (known.length > 0) {
@@ -1133,7 +1147,9 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   ).slice(0, 12);
   const banCue =
     combinedBans.length > 0
-      ? `Avoid repeating these overused phrases/clichés: ${combinedBans.join(" / ")}.`
+      ? (state.bannedPhrases && state.bannedPhrases.length > 0
+          ? `Keep sensory imagery fresh and varied; steer clear of custom banned terms (${state.bannedPhrases.slice(0, 6).join(" / ")}).`
+          : `Vary sentence rhythm and concrete sensory details so prose stays crisp and non-repetitive.`)
       : null;
   const activeStorylets = evaluateActiveStorylets(state);
   const pointInTimeOverride =
@@ -1265,7 +1281,7 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
   // 4b. Optional Inner Monologue cue (styled cleanly by Markdown transformer)
   if (state.innerMonologue) {
     pushSection(
-      `<rp_monologue_cue>\nBefore the visible narrative prose, briefly include 1-2 in-character sentences of ${primaryFocalNpc}'s unspoken inner monologue wrapped in <thought>...</thought>. Keep it grounded in their current stance and never leak out-of-world meta commentary.\n</rp_monologue_cue>`,
+      `<rp_monologue_cue>\nBefore the visible narrative prose, briefly include 1-2 in-character sentences of ${primaryFocalNpc}'s unspoken inner monologue wrapped in <rp_inner_voice>...</rp_inner_voice>. Keep it grounded in their current stance and never leak out-of-world meta commentary.\n</rp_monologue_cue>`,
       1,
     );
   }
@@ -1411,7 +1427,11 @@ export function attachZone3ToMessages(
  */
 export function extractRecentMessagesText(messages: PiMessage[], depth = 4): string {
   const inWorld = messages.filter(
-    (m) => m.customType !== "rp:ooc" && m.customType !== "rp:event" && m.role !== "toolResult",
+    (m) =>
+      m.customType !== "rp:ooc" &&
+      m.customType !== "rp:event" &&
+      m.role !== "toolResult" &&
+      (m.details as { readerOnly?: boolean } | undefined)?.readerOnly !== true,
   );
   const slice = inWorld.slice(-Math.max(1, depth));
   const chunks: string[] = [];

@@ -153,6 +153,10 @@ function cloneStagingState(state: SessionRpState): SessionRpState {
     physicalState[actor] = { ...snap };
   }
 
+  const inventoryNotes: SessionRpState["inventoryNotes"] = {};
+  for (const [actor, rec] of Object.entries(state.inventoryNotes ?? {})) {
+    inventoryNotes[actor] = { ...rec };
+  }
   return {
     ...state,
     presentNpcs: [...state.presentNpcs],
@@ -167,6 +171,7 @@ function cloneStagingState(state: SessionRpState): SessionRpState {
     stats,
     statBounds,
     inventory,
+    inventoryNotes,
     cfsmDefs,
     cfsmStates,
     clocks,
@@ -608,8 +613,8 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
         applied.push(summary);
       };
 
-      if (typeof params.location === "string" || Array.isArray(params.present_npcs)) {
-        const loc = typeof params.location === "string" ? params.location : staging.location;
+      if ((typeof params.location === "string" && params.location.trim()) || Array.isArray(params.present_npcs)) {
+        const loc = typeof params.location === "string" && params.location.trim() ? params.location.trim() : staging.location;
         const npcs = Array.isArray(params.present_npcs) ? params.present_npcs.map(String) : staging.presentNpcs;
         stageTx(
           { kind: "location_set", location: loc, presentNpcs: npcs },
@@ -700,7 +705,9 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
 
       if (params.flags && typeof params.flags === "object" && !Array.isArray(params.flags)) {
         for (const [k, v] of Object.entries(params.flags as Record<string, unknown>)) {
-          stageTx({ kind: "flag_set", flag: k, value: Boolean(v) }, `flag.${k}=${Boolean(v)}`);
+          const cleanK = k.trim();
+          if (!cleanK || cleanK === "__proto__" || cleanK === "constructor" || cleanK === "prototype") continue;
+          stageTx({ kind: "flag_set", flag: cleanK, value: Boolean(v) }, `flag.${cleanK}=${Boolean(v)}`);
         }
       }
 
@@ -708,7 +715,8 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
         for (const c of params.clocks as Array<Record<string, unknown>>) {
           const clockId = String(c.clockId ?? "");
           const delta = Number(c.delta ?? 0);
-          const max = typeof c.max === "number" ? c.max : staging.clocks[clockId]?.max ?? 4;
+          const rawMax = typeof c.max === "number" && Number.isFinite(c.max) && c.max > 0 ? Math.trunc(c.max) : undefined;
+          const max = rawMax ?? staging.clocks[clockId]?.max ?? 4;
           const label = typeof c.label === "string" ? c.label : staging.clocks[clockId]?.label ?? clockId;
           if (!clockId || !Number.isFinite(delta)) continue;
           const setFlags =
@@ -745,11 +753,7 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
                   c.label.toLowerCase() === label.toLowerCase(),
               )?.id;
             }
-            if (!targetId) {
-              targetId = Object.values(staging.conditions).find(
-                (c) => c.label.toLowerCase() === label.toLowerCase(),
-              )?.id;
-            }
+            // Strictly scope condition removal to the requested actor (never delete another actor's condition by label alone)
             if (targetId) {
               stageTx({ kind: "condition_remove", id: targetId, reason: "tool" }, `condition-${actorId}.${label}`);
             }
@@ -1137,12 +1141,16 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
 
       if (Array.isArray(params.beliefs)) {
         for (const b of params.beliefs as Array<Record<string, unknown>>) {
+          const actorStr = String(b.actor ?? "").trim();
+          const targetStr = String(b.target ?? "").trim();
+          const beliefStr = String(b.belief ?? "").trim();
+          if (!actorStr || !targetStr || !beliefStr) continue;
           rt.commitTx({
             kind: "belief_update",
-            actorId: String(b.actor ?? ""),
-            target: String(b.target ?? ""),
-            activatingEvent: String(b.activatingEvent ?? ""),
-            belief: String(b.belief ?? ""),
+            actorId: actorStr,
+            target: targetStr,
+            activatingEvent: String(b.activatingEvent ?? "").trim(),
+            belief: beliefStr,
             subjectiveInsight: typeof b.subjectiveInsight === "string" ? b.subjectiveInsight.trim() || undefined : undefined,
             emotionalTone: typeof b.emotionalTone === "string" ? b.emotionalTone.trim() || undefined : undefined,
             turn: state.turn,
@@ -1299,23 +1307,33 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
         if (facs.length > 0) {
           sections.push("## Factions\n" + facs.map((f) => `- ${f.name}: standing=${f.standing}, heat=${f.heat}/6, stance=${f.stance}${f.note ? ` (${f.note})` : ""}`).join("\n"));
         }
-        const agendas = Object.values(state.npcAgendas).filter((a) => matchQ(`${a.actorId} ${a.goal} ${a.currentActivity}`));
-        if (agendas.length > 0) {
-          sections.push("## Off-Screen NPC Agendas\n" + agendas.map((a) => `- ${a.actorId}: ${a.goal} | ${a.currentActivity}${a.etaTurns != null ? ` (ETA:${a.etaTurns}t)` : ""}`).join("\n"));
-        }
-        const bonds = Object.values(state.pairBonds).filter((b) => matchQ(`${b.actorA} ${b.actorB} ${b.stance} ${b.note}`));
+        const presentSet = new Set(state.presentNpcs.map((n) => n.toLowerCase()));
+        const personaLow = (state.currentPersona?.name ?? "").toLowerCase();
+        const isPresentOrPc = (n: string) => {
+          const low = n.toLowerCase();
+          return low === "player" || (Boolean(personaLow) && low === personaLow) || presentSet.has(low);
+        };
+        const bonds = Object.values(state.pairBonds).filter(
+          (b) => (isPresentOrPc(b.actorA) || isPresentOrPc(b.actorB)) && matchQ(`${b.actorA} ${b.actorB} ${b.stance} ${b.note}`),
+        );
         if (bonds.length > 0) {
-          sections.push("## NPC Pair Bonds\n" + bonds.map((b) => `- ${b.actorA} <-> ${b.actorB}: ${b.stance} (tension ${b.tension}) ${b.note}`).join("\n"));
+          sections.push("## Visible NPC Pair Bonds\n" + bonds.map((b) => `- ${b.actorA} <-> ${b.actorB}: ${b.stance} (tension ${b.tension}) ${b.note}`).join("\n"));
         }
-        const commits = Array.from(state.commitments.values()).filter((c) => c.status === "active" && matchQ(`${c.actor} ${c.target} ${c.promise}`));
+        const commits = Array.from(state.commitments.values()).filter(
+          (c) => c.status === "active" && (isPresentOrPc(c.actor) || isPresentOrPc(c.target)) && matchQ(`${c.actor} ${c.target} ${c.promise}`),
+        );
         if (commits.length > 0) {
           sections.push("## Active Commitments\n" + commits.map((c) => `- [${c.id}] ${c.actor} -> ${c.target}: ${c.promise}`).join("\n"));
         }
-        const echoes = Array.from(state.consequences.values()).filter((e) => e.status === "pending" && matchQ(`${e.choice} ${e.consequence}`));
-        if (echoes.length > 0) {
-          sections.push("## Pending Consequence Echoes\n" + echoes.map((e) => `- [${e.id} | ${e.weight}] ${e.choice} -> ${e.consequence}`).join("\n"));
-        }
-        const clues = Array.from(state.facts.values()).filter((f) => f.validUntilTurn === null && (f.statement.startsWith("[线索]") || f.entities.includes("线索")) && matchQ(f.statement));
+        // Off-screen NPC agendas and pending consequence echoes are DirectorView-only and excluded from IC recall.
+        const clues = Array.from(state.facts.values()).filter(
+          (f) =>
+            f.validUntilTurn === null &&
+            (isFactVisibleToActor(f, "player", registry) ||
+              (Boolean(state.currentPersona?.name) && isFactVisibleToActor(f, state.currentPersona.name, registry))) &&
+            (f.statement.startsWith("[线索]") || f.entities.includes("线索")) &&
+            matchQ(f.statement),
+        );
         if (clues.length > 0) {
           sections.push("## Mystery Clues\n" + clues.map((c) => `- [${c.id} | T${c.validFromTurn}] ${c.statement}`).join("\n"));
         }
@@ -1476,12 +1494,18 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
         tokenBudget: Math.min(3200, budget),
         maxPassages: 6,
         isManual: true,
+        mutedIds: state.workingContextMutes,
       });
 
       const qLower = query.toLowerCase();
       const qTokens = new Set(tokenizeHybrid(qLower));
+      const canSeeFactInScene = (f: BiTemporalFact) =>
+        isFactVisibleToActor(f, "player", registry) ||
+        (Boolean(state.currentPersona?.name) && isFactVisibleToActor(f, state.currentPersona.name, registry)) ||
+        state.presentNpcs.some((npc) => isFactVisibleToActor(f, npc, registry));
       const matchedFacts = getActiveFacts(state, registry)
         .filter((f) => {
+          if (!canSeeFactInScene(f)) return false;
           if (f.statement.toLowerCase().includes(qLower) || f.entities.some((e) => e.toLowerCase().includes(qLower))) {
             return true;
           }
@@ -1594,8 +1618,9 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
         const histFacts = getHistoricalFacts(state, registry)
           .filter(
             (f) =>
-              f.statement.toLowerCase().includes(qLower) ||
-              f.entities.some((e) => e.toLowerCase().includes(qLower)),
+              canSeeFactInScene(f) &&
+              (f.statement.toLowerCase().includes(qLower) ||
+                f.entities.some((e) => e.toLowerCase().includes(qLower))),
           )
           .slice(0, 4);
         if (histFacts.length > 0) {
@@ -1607,7 +1632,7 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
         }
       }
       if (matchedHooks.length > 0) {
-        parts.push(`## Matching Foresights\n${matchedHooks.map((h) => `- [${h.id}] ${h.summary} (${h.triggerHint})`).join("\n")}`);
+        parts.push(`## Matching Foresights\n${matchedHooks.map((h) => `- [${h.id}] ${h.summary}`).join("\n")}`);
       }
 
       return {
@@ -1686,7 +1711,7 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
         // Optional Hybrid Semantic RRF fusion when Embedding endpoint is configured in Settings
         const embCfg = loadUiPrefs().embeddingConfig;
         if (result.mode === "search" && embCfg?.enabled && typeof params.query === "string" && params.query.trim()) {
-          const allRounds = extractCommittedRounds(branch);
+          const allRounds = extractCommittedRounds(branch, { hiddenEntryIds: state.hiddenEntryIds, hiddenFingerprints: state.hiddenFingerprints });
           const docs = allRounds.map((r) => r.messages.map((m) => m.text).join("\n").slice(0, 1200));
           const semRanked = await rankBySemanticSimilarity(embCfg, params.query.trim(), docs, 0.28);
           if (semRanked && semRanked.length > 0) {
@@ -1899,8 +1924,11 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
       const voiceAnchor =
         Object.values(state.voiceAnchors).find((v) => normName(v.actorId) === actorCanonLow) ??
         cardForDelib?.worldProfile?.voiceAnchors?.find((v) => normName(v.actorId) === actorCanonLow);
+      const actorLow = actor.toLowerCase();
       const relevantFactions = Object.values(state.factions).filter(
-        (f) => f.heat >= 3 || Math.abs(f.standing) >= 25 || (f.note && f.note.toLowerCase().includes(actor.toLowerCase())),
+        (f) =>
+          f.name.toLowerCase().includes(actorLow) ||
+          (f.note && f.note.toLowerCase().includes(actorLow)),
       ).slice(0, 4);
 
       const lines: string[] = [`# Isolated Epistemic View: ${actor}`];

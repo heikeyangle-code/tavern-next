@@ -1588,14 +1588,21 @@ export async function actionToggleHide(
   if (!pick || pick.startsWith("✕")) return;
 
   if (pick.startsWith("✨")) {
+    const userIds = Array.from(state.hiddenEntryIds).filter((id) => !state.systemHiddenEntryIds.has(id));
+    const userFps = Array.from(state.hiddenFingerprints).filter((fp) => !state.systemHiddenFingerprints.has(fp));
+    if (userIds.length === 0 && userFps.length === 0) {
+      ctx.ui.notify("没有可恢复的用户手动隐藏楼层（系统自动隔离的 OOC/废稿保持隐藏）。", "info");
+      return;
+    }
     rt.commitTx({
       kind: "hide_toggle",
-      entryIds: Array.from(state.hiddenEntryIds),
-      fingerprints: Array.from(state.hiddenFingerprints),
+      entryIds: userIds,
+      fingerprints: userFps,
       hidden: false,
+      reason: "user",
     });
     rt.refreshHud(ctx);
-    ctx.ui.notify("已恢复全部隐藏楼层。", "info");
+    ctx.ui.notify(`已恢复 ${Math.max(userIds.length, userFps.length)} 条用户手动隐藏楼层（OOC/废稿保持隔离）。`, "info");
     return;
   }
 
@@ -1624,16 +1631,24 @@ export async function actionManualRoll(rt: RpRuntimeHandle, ctx: PiExtensionCont
     dc = dcMatch ? Number(dcMatch[1]) : undefined;
     expr = trimmed.replace(/\bdc\s*\d+/i, "").trim() || "1d20";
   } else {
-    const presetPick = await ctx.ui.select("🎲 快捷掷骰检定器", [
-      "1d20 — 标准二十面骰 (D&D / 通用)",
+    const tensionVal = preState.sceneTension ?? 0;
+    const positionLabel = tensionVal >= 70 ? "绝境 · 高危" : tensionVal >= 40 ? "冒险 · 标准" : "受控 · 稳健";
+    const presetPick = await ctx.ui.select(`🎲 快捷掷骰检定（当前立场：${positionLabel}）`, [
+      "⚡ 1d20 — 极速一键检定（免设 DC/事由）",
+      "🎯 2d6 — 极速叙事检定（10+大胜 / 7-9代价成功 / 6-变故）",
+      "1d20 — 标准二十面骰（自选 DC/技能）",
       "2d20kh1 — 优势检定（掷 2 颗取高）",
       "2d20kl1 — 劣势检定（掷 2 颗取低）",
       "1d100 — 百分骰 (COC / 技能检定)",
-      "2d6 — 双六面骰 (PbtA / 经典叙事)",
       "✏️ 输入自定义公式（如 4d6kh3+2）",
     ]);
     if (!presetPick) return;
-    if (presetPick.startsWith("✏️")) {
+    const isQuickRoll = presetPick.startsWith("⚡") || presetPick.startsWith("🎯");
+    if (presetPick.startsWith("⚡")) {
+      expr = "1d20";
+    } else if (presetPick.startsWith("🎯")) {
+      expr = "2d6";
+    } else if (presetPick.startsWith("✏️")) {
       const custom = (await ctx.ui.input("输入掷骰公式（支持 kh/kl 与 +/- 修正）", "1d20+3"))?.trim();
       if (!custom) return;
       expr = custom;
@@ -1641,22 +1656,24 @@ export async function actionManualRoll(rt: RpRuntimeHandle, ctx: PiExtensionCont
       expr = presetPick.split(" ")[0]!;
     }
 
-    const dcPick = await ctx.ui.select("设置检定难度 (DC，可选)", [
-      "不设难度（仅输出点数）",
-      "DC 10（简单）",
-      "DC 15（中等）",
-      "DC 20（困难）",
-      "✏️ 自定义 DC",
-    ]);
-    if (!dcPick) return;
-    if (dcPick.startsWith("DC ")) {
-      const m = /^DC\s+(\d+)/.exec(dcPick);
-      if (m) dc = Number(m[1]);
-    } else if (dcPick.startsWith("✏️")) {
-      const dcRaw = await ctx.ui.input("输入目标 DC", "12");
-      if (dcRaw === undefined) return;
-      const d = Number(dcRaw.trim());
-      if (Number.isFinite(d) && d > 0) dc = d;
+    if (!isQuickRoll) {
+      const dcPick = await ctx.ui.select("设置检定难度 (DC，可选)", [
+        "不设难度（仅输出点数）",
+        "DC 10（简单）",
+        "DC 15（中等）",
+        "DC 20（困难）",
+        "✏️ 自定义 DC",
+      ]);
+      if (!dcPick) return;
+      if (dcPick.startsWith("DC ")) {
+        const m = /^DC\s+(\d+)/.exec(dcPick);
+        if (m) dc = Number(m[1]);
+      } else if (dcPick.startsWith("✏️")) {
+        const dcRaw = await ctx.ui.input("输入目标 DC", "12");
+        if (dcRaw === undefined) return;
+        const d = Number(dcRaw.trim());
+        if (Number.isFinite(d) && d > 0) dc = d;
+      }
     }
 
     const modSkills = preState.active
@@ -1679,7 +1696,7 @@ export async function actionManualRoll(rt: RpRuntimeHandle, ctx: PiExtensionCont
       }
     }
 
-    const reasonRaw = await ctx.ui.input("检定事由（可留空）", chosenSkill ? chosenSkill.name : "");
+    const reasonRaw = isQuickRoll ? (chosenSkill ? chosenSkill.name : "") : await ctx.ui.input("检定事由（可留空）", chosenSkill ? chosenSkill.name : "");
     if (reasonRaw === undefined) return;
     reason = reasonRaw.trim();
   }
@@ -1765,13 +1782,22 @@ export async function actionManualRoll(rt: RpRuntimeHandle, ctx: PiExtensionCont
       rt.refreshHud(ctx);
     }
 
-    let sendMode: "none" | "strict" | "fail_forward" = "none";
+    let sendMode: "none" | "strict" | "fail_forward" | "devils_bargain" = "none";
     if (curState.active && !trimmed) {
-      const isFailureOrClose = res.success === false || (dc !== undefined && res.total < dc);
+      const isFailureOrClose = res.success === false || res.tier === "partial_success" || res.tier === "miss" || (dc !== undefined && res.total < dc);
+      const tierBadge =
+        res.tier === "full_success"
+          ? "完全成功"
+          : res.tier === "partial_success"
+            ? "代价成功(7-9/擦边)"
+            : res.tier === "miss"
+              ? "失手变故"
+              : outcomeText;
       const rollOpts = isFailureOrClose
         ? [
-            "🔥 向前失败 / 代价成功（推进剧情，但付出代价或触发新变故）",
-            "🚀 严格按失败结果发给 AI 续写",
+            "😈 接受「魔鬼交易」换取成功（立刻达成目标，但引发 1 项不可逆代价/警戒+1）",
+            "🔥 向前失败 / 代价成功（推进剧情，付出代价或触发新变故）",
+            "🚀 严格按检定结果发给 AI 续写",
             "👀 仅记录点数，不触发 AI 回复",
           ]
         : [
@@ -1779,21 +1805,24 @@ export async function actionManualRoll(rt: RpRuntimeHandle, ctx: PiExtensionCont
             "👀 仅记录点数，不触发 AI 回复",
           ];
       const follow = await ctx.ui.select(
-        `🎲 ${res.expression} → ${res.total}${outcomeText ? ` · ${outcomeText}` : ""}`,
+        `🎲 ${res.expression} → ${res.total}${tierBadge ? ` · ${tierBadge}` : ""}`,
         rollOpts,
       );
-      if (follow?.startsWith("🔥")) sendMode = "fail_forward";
+      if (follow?.startsWith("😈")) sendMode = "devils_bargain";
+      else if (follow?.startsWith("🔥")) sendMode = "fail_forward";
       else if (follow?.startsWith("🚀")) sendMode = "strict";
     }
 
     if (sendMode !== "none") {
       const busy = ctx.isIdle?.() === false;
       const pacingDirective =
-        sendMode === "fail_forward"
-          ? "采用「向前失败 / 代价成功（Fail Forward）」原则：绝不让剧情原地卡死或无事发生，请让主角勉强达成目标但付出沉重代价（受伤/暴露/欠人情/触发警报），或失败的同时引爆新的戏剧变故推动剧情前进。"
-          : res.success === false
-            ? "请严格依据失败结果继续演绎，但不要让剧情原地停滞，需顺势带出新的阻力或转折。"
-            : "请严格依据此判定结果继续演绎剧情。";
+        sendMode === "devils_bargain"
+          ? "玩家接受了「魔鬼交易（Devil's Bargain）」：请让本次行动成功达成核心目标，但必须立刻兑现一项不可逆的戏剧代价（如势力警戒升级、遗留铁证、重要NPC起疑或推进一条危机时钟）。"
+          : sendMode === "fail_forward" || res.tier === "partial_success"
+            ? "采用「向前失败 / 代价成功（Fail Forward / PbtA 7-9）」原则：绝不让剧情原地卡死，让主角勉强达成目标但付出明确代价（受伤/暴露/欠人情/触发警报），或顺势引爆新的戏剧变故。"
+            : res.success === false || res.tier === "miss"
+              ? "请严格依据失手结果继续演绎，并顺势带出新的阻力或危机推进，不让剧情原地停滞。"
+              : "请严格依据此判定结果继续演绎剧情。";
       const rollPrompt = `[玩家掷骰检定] 公式：${res.expression}${reason ? `（事由：${reason}）` : ""}，结果：${res.total}${dc !== undefined ? ` / DC ${dc}` : ""}${outcomeText ? ` → ${outcomeText}` : ""}。${pacingDirective}`;
       rt.pi.sendMessage(
         {
@@ -1981,7 +2010,7 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
       .slice(0, 4)
       .map((ag) => `${ag.actorId}: ${ag.goal}${ag.currentActivity ? ` (${ag.currentActivity})` : ""}`);
     const recentFacts = getActiveFacts(state)
-      .slice(-8)
+      .slice(0, 8)
       .map((f) => f.statement);
     const factionEntries = Object.values(state.factions);
     const isDeepSkip = dayDelta >= 7 || parsedSpan.years >= 1 || factionEntries.length >= 2;
@@ -2084,7 +2113,10 @@ export async function actionSkipMontage(rt: RpRuntimeHandle, ctx: PiExtensionCon
             return `${matched?.name ?? f.factionId} ${[f.repDelta ? `声望${f.repDelta > 0 ? "+" : ""}${f.repDelta}` : "", f.heatDelta ? `警戒${f.heatDelta > 0 ? "+" : ""}${f.heatDelta}` : ""].filter(Boolean).join("/")}${f.reason ? `（${f.reason}）` : ""}`;
           }).join("；")}`
         : null,
-      ...(sim.offscreenEvents ?? []).map((e) => `${e.public === false ? "🔒 幕后暗流" : "📰 世界变动"}：${e.statement}`),
+      ...(sim.offscreenEvents ?? []).filter((e) => e.public !== false).map((e) => `📰 世界变动：${e.statement}`),
+      (sim.offscreenEvents ?? []).some((e) => e.public === false)
+        ? `🔒 幕后暗流：已暗中推演 ${(sim.offscreenEvents ?? []).filter((e) => e.public === false).length} 条（对玩家保密，待剧情探索触发）`
+        : null,
       sim.openingBeat ? `🎬 切入镜头：${sim.openingBeat}` : null,
     ].filter(Boolean);
 
@@ -2765,7 +2797,7 @@ export async function actionReroll(rt: RpRuntimeHandle, ctx: PiExtensionContext,
   const normalizedAssistant = normalizeBranchMessage(assistantEntry);
   if (!normalizedAssistant) return;
   const fp = computeMessageFingerprint(normalizedAssistant);
-  rt.commitTx({ kind: "hide_toggle", entryIds: [assistantEntry.id], fingerprints: [fp], hidden: true });
+  rt.commitTx({ kind: "hide_toggle", entryIds: [assistantEntry.id], fingerprints: [fp], hidden: true, reason: "reroll" });
   if (steerHint) {
     rt.commitTx({
       kind: "note_set",
@@ -2838,27 +2870,17 @@ export async function actionRecap(rt: RpRuntimeHandle, ctx: PiExtensionContext):
     lines.push(`进行时钟：${activeClocks.map((c) => `${c.label} (${c.value}/${c.max})`).join(" · ")}`);
   }
 
-  const facts = getActiveFacts(state).slice(0, 5);
+  const recapCard = rt.getCard();
+  const recapRegistry = recapCard
+    ? buildEntityRegistry({ card: recapCard, extraCastCards: rt.getExtraCastCards(), state })
+    : undefined;
+  const facts = recapCard
+    ? buildEpistemicProjection({ state, card: recapCard, mode: "pc", registry: recapRegistry }).pcKnownFacts.slice(0, 5)
+    : getActiveFacts(state).filter((f) => f.witnessIds === "public").slice(0, 5);
   if (facts.length > 0) {
-    lines.push("", "【近期有效事实】");
+    lines.push("", "【已知近期事实】");
     for (const f of facts) {
       lines.push(`· [T${f.validFromTurn}] ${f.statement}`);
-    }
-  }
-
-  const latestBeliefs = state.beliefs.slice(-3).reverse();
-  if (latestBeliefs.length > 0) {
-    lines.push("", "【人物最新信念】");
-    for (const b of latestBeliefs) {
-      lines.push(`· ${b.actorId} → ${b.target}：${b.belief}（因：${b.activatingEvent}）`);
-    }
-  }
-
-  const openHooks = Array.from(state.foresights.values()).filter((h) => h.status === "open").slice(0, 4);
-  if (openHooks.length > 0) {
-    lines.push("", "【未回收伏笔】");
-    for (const h of openHooks) {
-      lines.push(`· ${h.summary}${h.triggerHint ? `（线索：${h.triggerHint}）` : ""}`);
     }
   }
 
@@ -2870,7 +2892,8 @@ export async function actionRecap(rt: RpRuntimeHandle, ctx: PiExtensionContext):
       details: {
         kind: "recap",
         title: "📜 前情提要",
-        subtitle: `T${state.turn} · 即时摘要`,
+        subtitle: `T${state.turn} · 玩家视角摘要`,
+        readerOnly: true,
       },
     },
     { triggerTurn: false },
@@ -3089,7 +3112,7 @@ export async function actionSidePrompt(rt: RpRuntimeHandle, ctx: PiExtensionCont
     recentText: recent.join("\n"),
   });
   const memBookList = Array.from(state.memoryBooks.values())
-    .filter((b) => b.enabled)
+    .filter((b) => b.enabled && (mode === "director" || !/(?:幕后|秘密|导演|director|secret)/i.test(b.title)))
     .slice(-5)
     .map((b) => `- [${b.title} T${b.turnRange[0]}-${b.turnRange[1]}] ${b.summary.slice(0, 180)}`);
 
@@ -3539,6 +3562,7 @@ export async function actionGenerateLoreEntry(
   } else {
     ctx.ui.notify("当前角色卡缺少持久化目录，新条目仅在本次会话内存中生效。", "warning");
   }
+  rt.reloadRuntime(ctx);
   rt.refreshHud(ctx);
   ctx.ui.notify(`✅ 已将「${title}」收录进当前角色卡世界书（触发词：${keys.join("、")}）。`, "info");
 }
@@ -3747,6 +3771,7 @@ export async function actionXRay(rt: RpRuntimeHandle, ctx: PiExtensionContext): 
           kind: "xray",
           title: "🔍 工作上下文透视",
           subtitle: `T${xray.turn} · ~${totalTokens}t`,
+          readerOnly: true,
         },
       },
       { triggerTurn: false },
@@ -3974,7 +3999,6 @@ export async function actionUndoTx(rt: RpRuntimeHandle, ctx: PiExtensionContext,
     if (!ok) return;
     const txToApply = latest.undoTx;
     if (!txToApply) return;
-    latest.undoTx = undefined;
     rt.commitTx(txToApply);
     rt.refreshHud(ctx);
     ctx.ui.notify(`↩ 已撤销：${latest.summary}`, "info");
@@ -3992,7 +4016,6 @@ export async function actionUndoTx(rt: RpRuntimeHandle, ctx: PiExtensionContext,
   if (!chosen?.undoTx) return;
 
   const txToApply = chosen.undoTx;
-  chosen.undoTx = undefined;
   rt.commitTx(txToApply);
   rt.refreshHud(ctx);
   ctx.ui.notify(`↩ 已反向撤销：[T${chosen.turn}] ${chosen.summary}`, "info");
@@ -4119,6 +4142,10 @@ export async function actionManageLibrary(rt: RpRuntimeHandle, ctx: PiExtensionC
       if (!sub || sub.startsWith("←")) continue;
       const chosen = personas[opts.indexOf(sub)];
       if (!chosen) continue;
+      if (rt.getState().active && chosen.id === rt.getState().currentPersona.id) {
+        ctx.ui.notify(`马甲「${chosen.name}」正在当前会话中使用，请先切换为其他马甲后再删除。`, "warning");
+        continue;
+      }
       const ok = await ctx.ui.confirm("确认删除玩家马甲？", `删除马甲「${chosen.name}」？`);
       if (ok) {
         deletePersona(ctx.cwd, chosen.id);
@@ -4309,7 +4336,7 @@ export async function actionRewriteLast(rt: RpRuntimeHandle, ctx: PiExtensionCon
   }
 
   const fp = computeMessageFingerprint(lastTarget.msg);
-  rt.commitTx({ kind: "hide_toggle", entryIds: [lastTarget.entry.id], fingerprints: [fp], hidden: true });
+  rt.commitTx({ kind: "hide_toggle", entryIds: [lastTarget.entry.id], fingerprints: [fp], hidden: true, reason: "rewrite" });
   rt.pi.sendMessage(
     {
       customType: "rp:rewrite",
@@ -4387,6 +4414,7 @@ export async function actionStyleControl(rt: RpRuntimeHandle, ctx: PiExtensionCo
     if (!p) return;
     const next = p.split(" ")[0] as NarrativePovMode;
     rt.commitTx({ kind: "config_patch", narrativePov: next });
+    rt.refreshHud(ctx);
     ctx.ui.notify(`叙事视角已切换：${povZh[next]}`, "info");
   }
 }
@@ -4806,6 +4834,18 @@ interface PortableWorldSaveV1 {
     hudMode?: HudMode;
     settlementMode?: SettlementMode;
     sidecarModel?: string;
+    beat?: number;
+    phase?: string;
+    initialPersona?: PersonaProfile | null;
+    personaChangedMidSession?: boolean;
+    loreTokenBudget?: number;
+    loreBudgetUserSet?: boolean;
+    rawPassthrough?: boolean;
+    applyPresetSampling?: boolean;
+    objectiveUpdatedTurn?: number;
+    lastMeaningfulProgressTurn?: number;
+    initialLocation?: string;
+    lastRoll?: SessionRpState["lastRoll"];
   };
 }
 
@@ -4913,13 +4953,28 @@ export async function actionExportWorldSave(
       hudMode: state.hudMode,
       settlementMode: state.settlementMode,
       sidecarModel: state.sidecarModel,
+      beat: state.beat,
+      phase: state.phase,
+      initialPersona: state.initialPersona,
+      personaChangedMidSession: state.personaChangedMidSession,
+      loreTokenBudget: state.loreTokenBudget,
+      loreBudgetUserSet: state.loreBudgetUserSet,
+      rawPassthrough: state.rawPassthrough,
+      applyPresetSampling: state.applyPresetSampling,
+      objectiveUpdatedTurn: state.objectiveUpdatedTurn,
+      lastMeaningfulProgressTurn: state.lastMeaningfulProgressTurn,
+      initialLocation: state.initialLocation,
+      lastRoll: state.lastRoll,
     },
   };
 
+  const tmpOut = `${outPath}.tmp.${process.pid}.${Date.now()}`;
   try {
     fs.mkdirSync(saveDir, { recursive: true });
-    fs.writeFileSync(outPath, JSON.stringify(payload, null, 2), "utf-8");
+    fs.writeFileSync(tmpOut, JSON.stringify(payload, null, 2), "utf-8");
+    fs.renameSync(tmpOut, outPath);
   } catch (err) {
+    try { fs.unlinkSync(tmpOut); } catch { /* ignore */ }
     ctx.ui.notify(`导出世界存档失败：${(err as Error).message}`, "error");
     return;
   }
@@ -4948,11 +5003,13 @@ export async function actionImportWorldSave(
   const arg = argsText.trim();
   if (arg) {
     const direct = normalizeUserFilePath(arg, ctx.cwd);
-    const inSaveDir = path.join(saveDir, arg.endsWith(".rp-save.json") ? arg : `${arg}.rp-save.json`);
-    if (fs.existsSync(direct) && fs.statSync(direct).isFile()) {
-      targetPath = direct;
-    } else if (fs.existsSync(inSaveDir) && fs.statSync(inSaveDir).isFile()) {
+    const safeName = path.basename(arg.endsWith(".rp-save.json") ? arg : `${arg}.rp-save.json`);
+    const inSaveDir = path.resolve(saveDir, safeName);
+    const inSaveDirSafe = inSaveDir.startsWith(path.resolve(saveDir) + path.sep);
+    if (inSaveDirSafe && fs.existsSync(inSaveDir) && fs.statSync(inSaveDir).isFile()) {
       targetPath = inSaveDir;
+    } else if (fs.existsSync(direct) && fs.statSync(direct).isFile() && direct.endsWith(".rp-save.json")) {
+      targetPath = direct;
     } else {
       ctx.ui.notify(`找不到存档文件：${arg}`, "error");
       return;
@@ -5008,6 +5065,9 @@ export async function actionImportWorldSave(
     ctx.ui.notify("存档格式无效：缺少 state 字段。", "error");
     return;
   }
+
+  // Clear previous world collections cleanly before applying imported snapshot so old-world dirt never leaks
+  rt.commitTx({ kind: "world_snapshot_clear" });
 
   const factsArr = Array.isArray(snap.facts) ? snap.facts : [];
   const beliefsArr = Array.isArray(snap.beliefs) ? snap.beliefs : [];
@@ -5388,13 +5448,39 @@ export async function actionImportWorldSave(
     cfgPatch.sidecarModel = snap.sidecarModel || null;
     hasCfgPatch = true;
   }
+  if (typeof (snap as Record<string, unknown>).loreTokenBudget === "number") {
+    cfgPatch.loreTokenBudget = Number((snap as Record<string, unknown>).loreTokenBudget);
+    hasCfgPatch = true;
+  }
+  if (typeof (snap as Record<string, unknown>).rawPassthrough === "boolean") {
+    cfgPatch.rawPassthrough = Boolean((snap as Record<string, unknown>).rawPassthrough);
+    hasCfgPatch = true;
+  }
+  if (typeof (snap as Record<string, unknown>).applyPresetSampling === "boolean") {
+    cfgPatch.applyPresetSampling = Boolean((snap as Record<string, unknown>).applyPresetSampling);
+    hasCfgPatch = true;
+  }
   if (hasCfgPatch) {
     rt.commitTx(cfgPatch);
     if (cfgPatch.settlementMode !== undefined) {
       rt.activateRpTools();
     }
   }
+  if (typeof snap.turn === "number" && Number.isFinite(snap.turn) && snap.turn > 0) {
+    rt.commitTx({
+      kind: "state_checkpoint",
+      turn: Math.floor(snap.turn),
+      day: typeof snap.day === "number" ? Math.floor(snap.day) : rt.getState().day,
+      location: typeof snap.location === "string" ? snap.location : rt.getState().location,
+      era: typeof snap.era === "string" ? snap.era : rt.getState().era,
+      worldTimeLabel: typeof snap.worldTimeLabel === "string" ? snap.worldTimeLabel : rt.getState().worldTimeLabel,
+      presentNpcs: Array.isArray(snap.presentNpcs) ? snap.presentNpcs.filter((x): x is string => typeof x === "string") : [],
+      flags: {},
+      stats: {},
+    });
+  }
 
+  rt.reloadRuntime(ctx);
   rt.refreshHud(ctx);
   ctx.ui.notify(`📂 已导入世界存档：${path.basename(targetPath)}`, "info");
 }

@@ -72,8 +72,12 @@ export function extractPngCardJson(buf: Buffer): {
         const key = chunkData.subarray(0, nul).toString("latin1").toLowerCase();
         if (key === "ccv3" || key === "chara") {
           const valueBytes = chunkData.subarray(nul + 1);
-          const utf8Candidate = valueBytes.toString("utf8").replace(/^\uFEFF/, "").trim();
-          found.set(key, utf8Candidate.startsWith("{") ? utf8Candidate : valueBytes.toString("latin1"));
+          if (valueBytes.length > MAX_PNG_TEXT_BYTES) {
+            warnings.push(`Skipped oversized tEXt chunk "${key}" (${valueBytes.length} bytes)`);
+          } else {
+            const utf8Candidate = valueBytes.toString("utf8").replace(/^\uFEFF/, "").trim();
+            found.set(key, utf8Candidate.startsWith("{") ? utf8Candidate : valueBytes.toString("latin1"));
+          }
         }
       }
     } else if (type === "zTXt") {
@@ -116,7 +120,11 @@ export function extractPngCardJson(buf: Buffer): {
                   found.set(key, decoded);
                 }
               } else if (compressionFlag === 0) {
-                found.set(key, textBytes.toString("utf8"));
+                if (textBytes.length > MAX_PNG_TEXT_BYTES) {
+                  warnings.push(`Skipped oversized iTXt chunk "${key}" (${textBytes.length} bytes)`);
+                } else {
+                  found.set(key, textBytes.toString("utf8"));
+                }
               } else {
                 warnings.push(`Unsupported iTXt compression flag ${compressionFlag} in chunk "${key}"`);
               }
@@ -228,11 +236,13 @@ export function readZipEntries(buf: Buffer): Map<string, Buffer> {
   }
 
   const entries = new Map<string, Buffer>();
+  const usedRanges: Array<[number, number]> = [];
   let actualTotalBytes = 0;
   let pos = cdOffset;
+  const cdEnd = cdOffset + cdSize;
 
   for (let i = 0; i < totalEntries; i++) {
-    if (pos + 46 > buf.length || buf.readUInt32LE(pos) !== 0x02014b50) {
+    if (pos + 46 > cdEnd || pos + 46 > buf.length || buf.readUInt32LE(pos) !== 0x02014b50) {
       throw new Error(`Invalid ZIP central directory header at index ${i}`);
     }
     const method = buf.readUInt16LE(pos + 10);
@@ -242,12 +252,18 @@ export function readZipEntries(buf: Buffer): Map<string, Buffer> {
     const commentLen = buf.readUInt16LE(pos + 32);
     const localHeaderOffset = buf.readUInt32LE(pos + 42);
 
+    if (pos + 46 + nameLen + extraLen + commentLen > cdEnd) {
+      throw new Error(`ZIP central directory entry exceeds bounds at index ${i}`);
+    }
     const rawName = buf.subarray(pos + 46, pos + 46 + nameLen).toString("utf8");
     pos += 46 + nameLen + extraLen + commentLen;
 
     if (rawName.endsWith("/") || rawName.endsWith("\\")) continue;
 
     const safeName = sanitizeZipEntryPath(rawName);
+    if (entries.has(safeName)) {
+      throw new Error(`Duplicate ZIP entry path rejected: "${safeName}"`);
+    }
     if (actualTotalBytes >= MAX_ZIP_TOTAL_BYTES) {
       throw new Error(`ZIP/CHARX exceeds uncompressed size limit (${MAX_ZIP_TOTAL_BYTES} bytes)`);
     }
@@ -261,6 +277,14 @@ export function readZipEntries(buf: Buffer): Map<string, Buffer> {
     const dataEnd = dataStart + compressedSize;
     if (dataEnd > buf.length) {
       throw new Error(`Truncated ZIP entry data for "${safeName}"`);
+    }
+    if (compressedSize > 0) {
+      for (const [rs, re] of usedRanges) {
+        if (dataStart < re && rs < dataEnd) {
+          throw new Error(`Overlapping ZIP entry data range rejected for "${safeName}"`);
+        }
+      }
+      usedRanges.push([dataStart, dataEnd]);
     }
 
     const compressed = buf.subarray(dataStart, dataEnd);
@@ -356,7 +380,14 @@ export function unpackBuffer(buf: Buffer, filename = "input.json"): UnpackedInpu
     if (!cardBuf) {
       throw new Error(".charx 压缩包缺少根目录 card.json");
     }
-    const rawJson = JSON.parse(cardBuf.toString("utf8").replace(/^\uFEFF/, "").trim()) as Record<string, unknown>;
+    if (cardBuf.length > MAX_PNG_TEXT_BYTES) {
+      throw new Error(`.charx card.json exceeds size limit (${MAX_PNG_TEXT_BYTES} bytes)`);
+    }
+    const parsedCard = JSON.parse(cardBuf.toString("utf8").replace(/^\uFEFF/, "").trim());
+    if (!parsedCard || typeof parsedCard !== "object" || Array.isArray(parsedCard)) {
+      throw new Error(".charx 根目录 card.json 顶层必须是对象");
+    }
+    const rawJson = parsedCard as Record<string, unknown>;
     const assets: UnpackedAsset[] = [];
     for (const [entryName, data] of entries.entries()) {
       if (entryName === "card.json") continue;
@@ -380,6 +411,12 @@ export function unpackBuffer(buf: Buffer, filename = "input.json"): UnpackedInpu
 }
 
 export function unpackFile(filePath: string): UnpackedInput {
+  const st = fs.statSync(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const maxBytes = ext === ".json" ? 32 * 1024 * 1024 : ext === ".png" ? 64 * 1024 * 1024 : MAX_ZIP_TOTAL_BYTES;
+  if (st.size > maxBytes) {
+    throw new Error(`文件体积超出安全上限 (${Math.round(st.size / 1024 / 1024)}MiB > ${Math.round(maxBytes / 1024 / 1024)}MiB)`);
+  }
   const buf = fs.readFileSync(filePath);
   return unpackBuffer(buf, path.basename(filePath));
 }

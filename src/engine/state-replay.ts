@@ -78,7 +78,7 @@ function runStoryletCascade(state: SessionRpState, recordAudit: boolean): void {
   }
 }
 
-function isUndoTx(tx: RpTxEntry): boolean {
+export function isUndoTx(tx: RpTxEntry): boolean {
   const rec = tx as { reason?: string; note?: string };
   return rec.reason === "undo" || rec.note === "undo";
 }
@@ -196,6 +196,8 @@ export function createInitialRpState(): SessionRpState {
     notes: [],
     hiddenEntryIds: new Set<string>(),
     hiddenFingerprints: new Set<string>(),
+    systemHiddenEntryIds: new Set<string>(),
+    systemHiddenFingerprints: new Set<string>(),
     loreOverrides: {},
     loreSticky: {},
     loreCooldown: {},
@@ -323,16 +325,75 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
       }
       break;
 
-    case "hide_toggle":
+    case "hide_toggle": {
+      const isSystem = Boolean(tx.reason && tx.reason !== "user");
       for (const id of tx.entryIds) {
-        if (tx.hidden) state.hiddenEntryIds.add(id);
-        else state.hiddenEntryIds.delete(id);
+        if (tx.hidden) {
+          state.hiddenEntryIds.add(id);
+          if (isSystem) state.systemHiddenEntryIds.add(id);
+        } else {
+          state.hiddenEntryIds.delete(id);
+          state.systemHiddenEntryIds.delete(id);
+        }
       }
       for (const fp of tx.fingerprints ?? []) {
-        if (tx.hidden) state.hiddenFingerprints.add(fp);
-        else state.hiddenFingerprints.delete(fp);
+        if (tx.hidden) {
+          state.hiddenFingerprints.add(fp);
+          if (isSystem) state.systemHiddenFingerprints.add(fp);
+        } else {
+          state.hiddenFingerprints.delete(fp);
+          state.systemHiddenFingerprints.delete(fp);
+        }
       }
       break;
+    }
+
+    case "world_snapshot_clear": {
+      state.stats = {};
+      state.statBounds = {};
+      state.inventory = {};
+      state.inventoryNotes = {};
+      state.flags = {};
+      state.clocks = {};
+      state.cfsmDefs = {};
+      state.cfsmStates = {};
+      state.facts.clear();
+      state.beliefs = [];
+      state.foresights.clear();
+      state.storylets.clear();
+      state.memoryBooks.clear();
+      state.conditions = {};
+      state.factions = {};
+      state.commitments.clear();
+      state.consequences.clear();
+      state.npcAgendas = {};
+      state.pairBonds = {};
+      state.locationGraph = {};
+      state.physicalState = {};
+      state.notes = [];
+      state.workingContextPins = [];
+      state.workingContextMutes = {};
+      state.encounter = null;
+      state.turn = 0;
+      state.day = 1;
+      break;
+    }
+
+    case "state_checkpoint": {
+      if (tx.turn > state.turn) state.turn = tx.turn;
+      if (tx.day > state.day) state.day = tx.day;
+      if (!state.location && tx.location) state.location = tx.location;
+      if (!state.era && tx.era) state.era = tx.era;
+      if (!state.worldTimeLabel && tx.worldTimeLabel) state.worldTimeLabel = tx.worldTimeLabel;
+      if (state.presentNpcs.length === 0 && tx.presentNpcs.length > 0) state.presentNpcs = [...tx.presentNpcs];
+      for (const [k, v] of Object.entries(tx.flags ?? {})) {
+        if (!(k in state.flags)) state.flags[k] = v;
+      }
+      for (const [actor, smap] of Object.entries(tx.stats ?? {})) {
+        if (!state.stats[actor]) state.stats[actor] = { ...smap };
+      }
+      break;
+    }
 
     case "cast_set":
       state.activeCharacters = [...tx.slugs];

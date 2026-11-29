@@ -125,7 +125,7 @@ function flattenObject(
 ): Array<{ path: string; value: number | string | boolean; note?: string; min?: number; max?: number; isInventoryList?: boolean }> {
   if (depth > 4) return out;
   for (const [k, v] of Object.entries(obj)) {
-    if (k.startsWith("$") || k.startsWith("_")) continue;
+    if (k.startsWith("$") || k.startsWith("_") || k === "__proto__" || k === "constructor" || k === "prototype") continue;
     const fullPath = prefix ? `${prefix}.${k}` : k;
     if (typeof v === "number" || typeof v === "string" || typeof v === "boolean") {
       if (typeof v === "string" && v.length > 160) continue;
@@ -238,7 +238,7 @@ export function parseNestedYamlVariables(
     const rawKey = kvMatch[1]!.trim();
     const rest = kvMatch[2]!.trim();
 
-    if (rawKey.startsWith("$") || rawKey.startsWith("_")) {
+    if (rawKey.startsWith("$") || rawKey.startsWith("_") || rawKey === "__proto__" || rawKey === "constructor" || rawKey === "prototype") {
       stack.push({ indent, key: rawKey, skip: true });
       continue;
     }

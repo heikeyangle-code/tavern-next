@@ -120,6 +120,8 @@ function charDisplayWidth(ch: string): number {
     (code >= 0xac00 && code <= 0xd7a3) ||
     (code >= 0xf900 && code <= 0xfaff) ||
     (code >= 0xfe10 && code <= 0xfe6f) ||
+    (code >= 0x2300 && code <= 0x23ff) ||
+    (code >= 0x2600 && code <= 0x27bf) ||
     (code >= 0xff00 && code <= 0xff60) ||
     (code >= 0x1f300 && code <= 0x1faff)
   ) {

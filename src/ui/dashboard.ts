@@ -1617,7 +1617,7 @@ export async function openMemoryBookSection(rt: DashboardRuntime, ctx: PiExtensi
 
     const secretCount = activeFacts.filter((f) => f.witnessIds !== "public").length;
     const { blindSpots } = partitionEpistemicFacts(activeFacts, s.presentNpcs);
-    const recentFacts = activeFacts.slice(-14).reverse();
+    const recentFacts = activeFacts.slice(0, 14);
     const factRows = recentFacts.map((f, i) => {
       const vis = f.witnessIds === "public" ? "" : ` [仅:${f.witnessIds.join(",")}]`;
       return `▪ #${i + 1} [T${f.validFromTurn}]${vis} ${f.statement.slice(0, 38)}`;
@@ -1785,9 +1785,10 @@ export async function openMemoryBookSection(rt: DashboardRuntime, ctx: PiExtensi
         }
       } else if (act.startsWith("🗑")) {
         rt.commitTx({ kind: "fact_invalidate", factId: fact.id, validUntilTurn: s.turn, reason: "manual_panel" });
+        rt.refreshHud(ctx);
         ctx.ui.notify("已标记该记忆为过时。", "info");
       }
-    } else if (pick.startsWith("◇ 伏笔：")) {
+    } else if (pick.startsWith("◇ 伏笔 #")) {
       const hookIdx = hookRows.indexOf(pick);
       const hook = hookIdx >= 0 ? openHooks[hookIdx] : undefined;
       if (!hook) continue;
@@ -2647,12 +2648,14 @@ async function dispatchOverlayAction(rt: DashboardRuntime, ctx: PiExtensionConte
       return true;
     case "set:budget": {
       const cur = rt.getState().loreTokenBudget;
-      const valRaw = await ctx.ui.input("动态世界书 Token 预算（200-8000）", String(cur));
+      const valRaw = await ctx.ui.input("动态世界书 Token 预算（200-28000）", String(cur));
       if (valRaw === undefined) return true;
       const val = Number(valRaw.trim());
       if (Number.isFinite(val) && val >= 200) {
-        rt.commitTx({ kind: "config_patch", loreTokenBudget: Math.min(8000, Math.round(val)) });
-        ctx.ui.notify(`动态世界书预算已调整为 ${Math.min(8000, Math.round(val))} tokens`, "info");
+        const clamped = Math.min(28000, Math.round(val));
+        rt.commitTx({ kind: "config_patch", loreTokenBudget: clamped });
+        rt.refreshHud(ctx);
+        ctx.ui.notify(`动态世界书预算已调整为 ${clamped} tokens`, "info");
       }
       return true;
     }
@@ -2918,17 +2921,11 @@ export async function openQuestBoard(rt: DashboardRuntime, ctx: PiExtensionConte
       if (!act || act.startsWith("←")) continue;
       if (act.startsWith("🔥")) {
         rt.commitTx({ kind: "storylet_upsert", storylet: { ...st, status: "triggered" } });
+        rt.refreshHud(ctx);
         ctx.ui.notify(`🎭 已触发剧情卡「${st.title}」。`, "info");
       } else if (act.startsWith("✅")) {
+        // state-replay.ts automatically applies postEffects (setFlags & nextObjective) on completion
         rt.commitTx({ kind: "storylet_upsert", storylet: { ...st, status: "completed" } });
-        if (st.postEffects?.setFlags) {
-          for (const [k, v] of Object.entries(st.postEffects.setFlags)) {
-            rt.commitTx({ kind: "flag_set", flag: k, value: v });
-          }
-        }
-        if (st.postEffects?.nextObjective) {
-          rt.commitTx({ kind: "scene_objective_set", objective: st.postEffects.nextObjective });
-        }
         rt.refreshHud(ctx);
         ctx.ui.notify(`✅ 剧情卡「${st.title}」已完结。`, "info");
       } else {

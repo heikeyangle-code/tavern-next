@@ -202,10 +202,15 @@ export function getQuickImportRoots(cwd: string): Array<{ label: string; dir: st
 
   if (prefs.lastImportDir) add("🕘 上次导入目录", prefs.lastImportDir);
   add("📂 当前工作区", cwd);
+  const isAndroidEnv = process.platform === "android" || fs.existsSync("/sdcard/Download");
   add("📥 下载目录 (Downloads)", path.join(home, "Downloads"));
   add("📥 Android 下载 (/sdcard/Download)", "/sdcard/Download");
-  add("🖥 桌面 (Desktop)", path.join(home, "Desktop"));
-  add("📄 文档 (Documents)", path.join(home, "Documents"));
+  add("📥 Telegram 下载", "/sdcard/Download/Telegram");
+  add("📥 Termux 下载 (~/storage/downloads)", path.join(home, "storage", "downloads"));
+  if (!isAndroidEnv) {
+    add("🖥 桌面 (Desktop)", path.join(home, "Desktop"));
+    add("📄 文档 (Documents)", path.join(home, "Documents"));
+  }
   add("🏠 用户主目录 (~)", home);
 
   return candidates;
@@ -438,7 +443,7 @@ export async function pickFilesToImport(ctx: PiExtensionContext): Promise<string
     }
 
     // 3. Manual / drag-and-drop fallback
-    options.push("⌨️ 粘贴或拖入文件路径（支持相对路径、~ 与引号）");
+    options.push("⌨️ 输入或粘贴文件路径（支持相对路径、~ 与引号）");
     handlers.push(async () => {
       const raw = await ctx.ui.input(
         "粘贴或拖入 .png / .charx / .json 路径",

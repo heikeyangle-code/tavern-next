@@ -25,7 +25,7 @@ function extractMessagePlainText(msg: PiMessage): string {
 
 function stripCompactionNoise(raw: string): string {
   return raw
-    .replace(/<(?:think|thinking|thought|reasoning)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought|reasoning)\s*>/gi, "")
+    .replace(/<(?:think|thinking|thought|reasoning|redacted_reasoning|rp_inner_voice)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought|reasoning|redacted_reasoning|rp_inner_voice)\s*>/gi, "")
     .replace(/<(rp_[a-z0-9_]+)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
     .replace(/<lorebook_title_hints>[\s\S]*?<\/lorebook_title_hints>/gi, "")
     .replace(/\[\[RP_DELTA\]\][\s\S]*?(?:\[\[\/RP_DELTA\]\]|$)/gi, "")
@@ -37,7 +37,11 @@ function stripCompactionNoise(raw: string): string {
 export function condenseMessagesToBeats(messages: PiMessage[] | undefined, maxBeats = 10): string {
   if (!messages || messages.length === 0 || maxBeats <= 0) return "";
   const dialog = messages.filter(
-    (m) => (m.role === "user" || m.role === "assistant") && m.customType !== "rp:ooc" && m.customType !== "rp:event",
+    (m) =>
+      (m.role === "user" || m.role === "assistant") &&
+      m.customType !== "rp:ooc" &&
+      m.customType !== "rp:event" &&
+      (m.details as { readerOnly?: boolean } | undefined)?.readerOnly !== true,
   );
   if (dialog.length === 0) return "";
 
@@ -148,9 +152,13 @@ export async function buildSemanticMemSceneCompaction(
     signal?: AbortSignal;
   },
 ): Promise<string> {
-  const dialog = (options?.messagesToSummarize ?? []).filter(
-    (m) => (m.role === "user" || m.role === "assistant") && m.customType !== "rp:ooc" && m.customType !== "rp:event",
-  );
+  const dialog = (options?.messagesToSummarize ?? []).filter((m) => {
+    if ((m.role !== "user" && m.role !== "assistant") || m.customType === "rp:ooc" || m.customType === "rp:event") return false;
+    if ((m.details as { readerOnly?: boolean } | undefined)?.readerOnly === true) return false;
+    const mid = typeof m.entryId === "string" ? m.entryId : typeof m.id === "string" ? m.id : "";
+    if (mid && state.hiddenEntryIds.has(mid)) return false;
+    return true;
+  });
 
   const model = resolveSidecarModel(ctx, state.sidecarModel);
   if (dialog.length < 2 || !canCompleteWithRegistry(ctx, model)) {
@@ -266,7 +274,7 @@ export function maybeBuildAutoSceneChapter(
     .slice(0, 18);
 
   const rawSliceFacts = Array.from(state.facts.values())
-    .filter((f) => f.validFromTurn >= startTurn && f.validFromTurn <= endTurn)
+    .filter((f) => f.validUntilTurn === null && f.witnessIds === "public" && f.validFromTurn >= startTurn && f.validFromTurn <= endTurn)
     .slice(-5);
   const sliceFacts = rawSliceFacts.map((f) => f.statement);
   const sliceAudit = state.auditLog
@@ -292,7 +300,7 @@ export function maybeBuildAutoSceneChapter(
     (c) => `约定(${c.status === "fulfilled" ? "已履约" : c.status === "broken" ? "已违约" : "进行中"})：${c.actor}→${c.target}「${c.promise}」`,
   );
   const rawSliceStorylets = Array.from(state.storylets.values())
-    .filter((s) => (s.createdTurn >= startTurn && s.createdTurn <= endTurn) || s.status === "completed")
+    .filter((s) => s.createdTurn >= startTurn && s.createdTurn <= endTurn)
     .slice(-2);
   const sliceStorylets = rawSliceStorylets.map(
     (s) => `剧情节点(${s.status === "completed" ? "已完成" : s.status})：${s.title}`,

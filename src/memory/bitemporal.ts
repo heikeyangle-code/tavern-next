@@ -116,14 +116,29 @@ export function selectFactsForZone3(
   entityLimit = 12,
   registry?: EntityRegistry,
 ): BiTemporalFact[] {
-  const picked = selectFactsForConflictCheck(state, queryText, recentLimit, entityLimit, registry);
+  const personaName = state.currentPersona?.name ?? "";
+  const isKnownByAnyonePresent = (fact: BiTemporalFact): boolean =>
+    fact.witnessIds === "public" ||
+    isFactVisibleToActor(fact, "player", registry) ||
+    (Boolean(personaName) && isFactVisibleToActor(fact, personaName, registry)) ||
+    state.presentNpcs.some((npc) => isFactVisibleToActor(fact, npc, registry));
+
+  // Drop-Before-Prompt: never inject private secrets that NOBODY in the scene knows!
+  const picked = selectFactsForConflictCheck(state, queryText, recentLimit, entityLimit, registry).filter(isKnownByAnyonePresent);
   if (state.presentNpcs.length === 0) return picked;
 
   const seenIds = new Set(picked.map((f) => f.id));
   const extraSecrets: BiTemporalFact[] = [];
   for (const fact of getActiveFacts(state, registry)) {
     if (seenIds.has(fact.id) || fact.witnessIds === "public") continue;
-    const hidesFromPresent = state.presentNpcs.some((npc) => !isFactVisibleToActor(fact, npc, registry));
+    const knownBySomeonePresent =
+      isFactVisibleToActor(fact, "player", registry) ||
+      (Boolean(personaName) && isFactVisibleToActor(fact, personaName, registry)) ||
+      state.presentNpcs.some((npc) => isFactVisibleToActor(fact, npc, registry));
+    if (!knownBySomeonePresent) continue; // Drop-Before-Prompt: nobody present knows -> never inject!
+    const hidesFromPresent =
+      !isFactVisibleToActor(fact, "player", registry) ||
+      state.presentNpcs.some((npc) => !isFactVisibleToActor(fact, npc, registry));
     if (hidesFromPresent) {
       extraSecrets.push(fact);
       seenIds.add(fact.id);

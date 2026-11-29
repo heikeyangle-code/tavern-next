@@ -473,7 +473,7 @@ test("audit-10: Cascade Engine (clock->flag->storylet->chained storylet), timed 
   state.presentNpcs = ["艾琳", "凯尔"];
   const expandedTools = getDesiredRpTools(state, null);
   assert.ok(expandedTools.includes("rp_era_advance"));
-  assert.ok(expandedTools.includes("rp_npc_deliberate"));
+  assert.ok(!expandedTools.includes("rp_npc_deliberate"), "rp_npc_deliberate is kept out of default prose tool loop");
 
   // 3. Clock fill -> Flag -> Storylet auto-unlock -> Chained Storylet unlock
   applyRpTx(state, {

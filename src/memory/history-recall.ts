@@ -14,6 +14,7 @@
 import { createHash } from "node:crypto";
 import type { PiContentBlock, PiMessage, PiSessionEntry } from "../types.js";
 import { type Bm25Index, bm25Scores, buildBm25Index, hasPosting, tokenizeBigram } from "./bm25.js";
+import * as crypto from "node:crypto";
 import { computeMessageFingerprint } from "../engine/state-replay.js";
 import type { EntityRegistry } from "./entity-registry.js";
 
@@ -98,19 +99,28 @@ export function extractCommittedRounds(
   let turnCounter = 0;
 
   for (const e of branch) {
-    if (hiddenIds && typeof e.id === "string" && hiddenIds.has(e.id)) {
-      continue;
-    }
+    const entryHidden = Boolean(hiddenIds && typeof e.id === "string" && hiddenIds.has(e.id));
     if (e.type === "message" && e.message) {
       const m = e.message;
-      if (hiddenIds && typeof m.id === "string" && hiddenIds.has(m.id)) continue;
-      if (hiddenFps && hiddenFps.size > 0 && hiddenFps.has(computeMessageFingerprint(m))) continue;
+      const details = m.details as { readerOnly?: boolean } | undefined;
+      if (details?.readerOnly === true) continue;
       if (
         m.customType === "rp:ooc" ||
         m.customType === "rp:event" ||
         m.customType === "rp:error" ||
         m.customType === "rp:recovery"
       ) {
+        continue;
+      }
+      const msgHidden =
+        entryHidden ||
+        Boolean(hiddenIds && typeof m.id === "string" && hiddenIds.has(m.id)) ||
+        Boolean(hiddenFps && hiddenFps.size > 0 && hiddenFps.has(computeMessageFingerprint(m)));
+      if (msgHidden) {
+        if ((m.role === "assistant" || m.customType === "rp:rewrite") && !isToolCallAssistantMessage(m)) {
+          turnCounter += 1;
+          pendingUsers = [];
+        }
         continue;
       }
       if (m.display === false && m.customType !== "rp:greeting") continue;
@@ -338,7 +348,13 @@ export function recallHistory(options: {
     options.scope?.searches.add(searchKey);
 
     const lastRound = rounds[rounds.length - 1];
-    const hiddenSig = `${options.hiddenEntryIds?.size ?? 0}:${options.hiddenFingerprints?.size ?? 0}`;
+    const hiddenSig = crypto
+      .createHash("sha1")
+      .update(
+        `${Array.from(options.hiddenEntryIds ?? []).sort().join(",")}|${Array.from(options.hiddenFingerprints ?? []).sort().join(",")}`,
+      )
+      .digest("hex")
+      .slice(0, 12);
     const cacheKey = `${options.cacheScopeId ?? "default"}:${rounds.length}:${hiddenSig}:${lastRound ? roundSignature(lastRound) : "0"}`;
     const corpus = getOrBuildCorpus(rounds, cacheKey);
     const expandedQuery = options.registry ? options.registry.expandQueryForRecall(query).expandedText : query;

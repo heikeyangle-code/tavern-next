@@ -34,7 +34,7 @@ import type {
   SessionRpState,
 } from "./types.js";
 import { createHash } from "node:crypto";
-import { RP_ENTRY_TYPE, applyRpTx, computeMessageFingerprint, createInitialRpState, replayBranchState } from "./engine/state-replay.js";
+import { RP_ENTRY_TYPE, applyRpTx, computeMessageFingerprint, createInitialRpState, isUndoTx, replayBranchState } from "./engine/state-replay.js";
 import { loadCompiledCard, loadCompiledPreset, loadGlobalLoreEntries, resolveCardBySlug } from "./storage/workspace-store.js";
 import { recallLoreWithGraphPpr, recallMemoryBooks } from "./memory/graph-ppr.js";
 import { buildEntityRegistry } from "./memory/entity-registry.js";
@@ -160,18 +160,8 @@ export function getDesiredRpTools(state: SessionRpState, card: CompiledCard | nu
   }
   const tools: string[] = [...TOOL_ASSISTED_CORE_TOOLS];
   const modules = state.modules ?? card?.worldProfile?.modules;
-  const archetype = state.archetype || card?.worldProfile?.archetype || "companion";
   if (modules?.stages || Boolean(state.era?.trim())) {
     tools.push("rp_era_advance");
-  }
-  if (
-    state.presentNpcs.length >= 2 ||
-    Object.keys(state.npcAgendas).length > 0 ||
-    archetype === "ensemble" ||
-    archetype === "mystery" ||
-    archetype === "epic-saga"
-  ) {
-    tools.push("rp_npc_deliberate");
   }
   return tools;
 }
@@ -189,6 +179,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
   let lastUserText = "";
   let lastAssistantText = "";
   let lastSidecarSettledTurn = -1;
+  let activeSidecarAbort: AbortController | null = null;
   let consecutiveLeakRecoveries = 0;
   let runtimeEpoch = 0;
   const sessionUnlockedTools = new Set<string>();
@@ -196,6 +187,8 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
   let historyRecallCooldowns: HistoryRecallCooldown[] = [];
   let lastToolsHash = "";
   let lastZone1Hash = "";
+  let frozenZone1Key = "";
+  let frozenZone1Text = "";
   let lastZone1Tokens = 0;
   let lastZone2PrefixHashes: string[] = [];
   let pendingCacheInvalidation: ContextXRaySnapshot["cacheInvalidationReason"] = "first_turn";
@@ -271,7 +264,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     pi.appendEntry(RP_ENTRY_TYPE, tx);
     applyRpTx(state, tx);
     if (cascadeDepth >= 3 || !state.active) return;
-    if (tx.kind === "bind" || tx.kind === "unbind" || tx.kind === "lore_runtime") return;
+    if (tx.kind === "bind" || tx.kind === "unbind" || tx.kind === "lore_runtime" || isUndoTx(tx)) return;
     const reg = activeCard ? buildEntityRegistry({ card: activeCard, extraCastCards, state }) : undefined;
     const derived = evaluateCausalCascades({ tx, prevLocation, state, ctx: { registry: reg, maxDepth: 3 } });
     for (const childTx of derived) {
@@ -329,6 +322,11 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
 
   function teardownSessionRuntime(ctx: PiExtensionContext): void {
     runtimeEpoch += 1;
+    frozenZone1Key = "";
+    frozenZone1Text = "";
+    activeSidecarAbort?.abort();
+    activeSidecarAbort = null;
+    activeCwd = "";
     sessionUnlockedTools.clear();
     state = createInitialRpState();
     activeCard = null;
@@ -454,6 +452,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       }
     }
     if (!assistantText.trim()) return 0;
+    const startEpoch = runtimeEpoch;
     try {
       const sidecarRegistry = activeCard ? buildEntityRegistry({ card: activeCard, extraCastCards, state }) : undefined;
       const sidecarOpts = {
@@ -462,10 +461,13 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         state,
         commitTx,
         registry: sidecarRegistry,
+        getState: () => state,
+        isStale: () => runtimeEpoch !== startEpoch,
         lastUserText: userText,
         lastAssistantText: assistantText,
       };
       const committed = await runSidecarLightSettlement(sidecarOpts);
+      if (runtimeEpoch !== startEpoch) return 0;
       lastSidecarSettledTurn = state.turn;
       const sidecarStatus = (state as SessionRpState & { lastSidecarStatus?: unknown }).lastSidecarStatus;
       if (lastXRay && sidecarStatus !== undefined) {
@@ -593,12 +595,13 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       if (typeof flagSlug === "string" && flagSlug.trim()) {
         const resolved = resolveCardBySlug(ctx.cwd, flagSlug.trim());
         if (resolved) {
+          const startEpoch = runtimeEpoch;
           await bindCardToCurrentSession(runtime, ctx, {
             card: resolved.card,
             source: resolved.source,
             baseDir: resolved.baseDir,
           });
-          rpTitleSet = true;
+          if (runtimeEpoch === startEpoch) rpTitleSet = true;
         }
       }
     }
@@ -631,7 +634,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         }
         return {
           action: "transform",
-          text: `[OOC - Meta/Director Discussion; do NOT advance story prose. Answer accurately using full context/tools; ONLY call rp_state_patch/rp_fact_commit if the user explicitly asks to fix or update state/memory.]\n${inner}`,
+          text: `[OOC - Meta/Director Discussion; do NOT advance story prose. Answer accurately using full context/tools; Do not call write tools during OOC discussion; if the user wants to adjust state, tell them what should change or direct them to the World Panel.]\n${inner}`,
         };
       }
     }
@@ -666,11 +669,19 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       inlineDeltaEnabled: state.settlementMode === "tool-assisted",
       archetype: state.archetype || activeCard.worldProfile?.archetype || "companion",
     };
-    const zone1 = buildZone1FrozenPrefix(zone1Options);
-
-    const hash = computeZone1Hash(zone1);
     const activeToolsSorted = [...pi.getActiveTools()].sort().join(",");
     const toolsHash = createHash("sha256").update(activeToolsSorted, "utf8").digest("hex").slice(0, 12);
+    const z1Key = `${activeCard.slug}|${activePreset?.id ?? ""}|${toolsHash}|${state.settlementMode}|${Boolean(activeCard.forceFullZone1)}`;
+    let zone1: string;
+    if (frozenZone1Key === z1Key && frozenZone1Text) {
+      zone1 = frozenZone1Text;
+    } else {
+      zone1 = buildZone1FrozenPrefix(zone1Options);
+      frozenZone1Key = z1Key;
+      frozenZone1Text = zone1;
+    }
+
+    const hash = computeZone1Hash(zone1);
     lastZone1Tokens = estimateTokens(zone1);
 
     if (!lastZone1Hash) {
@@ -694,11 +705,15 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     const messages: PiMessage[] = Array.isArray(event?.messages) ? event.messages : [];
     if (messages.length === 0) return;
 
+    const ctxEpoch = runtimeEpoch;
     const visibleMessages = messages.filter((m) => {
       const entryId = typeof m.entryId === "string" ? m.entryId : typeof m.id === "string" ? m.id : "";
       if (entryId && state.hiddenEntryIds.has(entryId)) return false;
-      const details = m.details as { readerOnly?: boolean } | undefined;
+      const details = m.details as { readerOnly?: boolean; kind?: string } | undefined;
       if (details?.readerOnly === true) return false;
+      if (m.customType === "rp:event" && (details?.kind === "recap" || details?.kind === "xray" || details?.kind === "interlude")) {
+        return false;
+      }
       if (state.hiddenFingerprints.size > 0) {
         const fp = computeMessageFingerprint(m);
         if (state.hiddenFingerprints.has(fp)) return false;
@@ -716,9 +731,9 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       ? state.loreTokenBudget
       : Math.max(state.loreTokenBudget, cardDefaultBudget);
     const hasMemoryBooks = state.memoryBooks.size > 0;
-    const memoryBookBudget = hasMemoryBooks ? Math.min(2400, Math.floor(totalLoreBudget * 0.22)) : 0;
+    const memoryBookBudget = hasMemoryBooks ? Math.min(4000, Math.floor(totalLoreBudget * 0.25)) : 0;
     const isDualTrackCard = Boolean(activeCard.knowledgeIndex?.dualTrackActive && !activeCard.forceFullZone1);
-    const cardKbBudget = isDualTrackCard ? Math.min(6000, Math.floor(totalLoreBudget * 0.45)) : 0;
+    const cardKbBudget = isDualTrackCard ? Math.min(12000, Math.floor(Math.max(totalLoreBudget, 12000) * 0.55)) : 0;
     const loreBudget = Math.max(600, totalLoreBudget - memoryBookBudget - (isDualTrackCard ? Math.floor(cardKbBudget * 0.5) : 0));
 
     // Pi SDK async context hook: timeout-bounded (280ms) live semantic query embedding when enabled!
@@ -751,6 +766,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
           if (entry) loreSemanticScores.set(entry.id, h.similarity);
         }
       }
+      if (runtimeEpoch !== ctxEpoch || !state.active || !activeCard) return;
       if (cardSemHits && cardSemHits.length > 0 && activeCard.knowledgeIndex) {
         cardSemanticScores = new Map();
         for (const h of cardSemHits.slice(0, 16)) {
@@ -759,6 +775,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         }
       }
     }
+    if (runtimeEpoch !== ctxEpoch || !state.active || !activeCard) return;
 
     const recall = recallLoreWithGraphPpr({
       entries: allLoreEntries,
@@ -973,10 +990,11 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     const modelId = typeof (modelObj as { id?: string } | undefined)?.id === "string" ? String((modelObj as { id?: string }).id) : "";
     const isThinkingModel = Boolean(
       next.thinking ||
+      next.reasoning ||
       next.reasoning_effort ||
-      /reasoner|thinking|r1|r2|o1|o3|o4|gpt-5|claude-4|opus|sonnet-4|gemini-2.5|gemini-3|deepseek-v4/i.test(modelId),
+      /reasoner|thinking|r1|r2|o1|o3|o4|gpt-5|gpt-6|claude-4|claude-5|opus|sonnet-4|sonnet-5|fable|mythos|gemini-2\.5|gemini-3|gemini-4|deepseek-v4/i.test(modelId),
     );
-    const safeMaxTokens = (rawMax: number) => (isThinkingModel ? Math.max(4096, rawMax) : rawMax);
+    const safeMaxTokens = (rawMax: number, minFloor = 4096) => (isThinkingModel ? Math.max(minFloor, rawMax) : rawMax);
 
     let mutated = false;
 
@@ -985,21 +1003,26 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         next.generationConfig && typeof next.generationConfig === "object" && !Array.isArray(next.generationConfig)
           ? { ...(next.generationConfig as Record<string, unknown>) }
           : {};
+      const thinkingCfg = existingCfg.thinkingConfig as { thinkingBudget?: number } | undefined;
+      const geminiThinking = Boolean(thinkingCfg) || /gemini-(?:2\.5|3|4)/i.test(modelId);
       let cfgMutated = false;
-      if (typeof s.temperature === "number" && Number.isFinite(s.temperature)) {
-        existingCfg.temperature = s.temperature;
-        cfgMutated = true;
-      }
-      if (typeof s.topP === "number" && Number.isFinite(s.topP)) {
-        existingCfg.topP = s.topP;
-        cfgMutated = true;
-      }
-      if (typeof s.topK === "number" && Number.isFinite(s.topK) && s.topK > 0) {
-        existingCfg.topK = Math.trunc(s.topK);
-        cfgMutated = true;
+      if (!geminiThinking) {
+        if (typeof s.temperature === "number" && Number.isFinite(s.temperature)) {
+          existingCfg.temperature = s.temperature;
+          cfgMutated = true;
+        }
+        if (typeof s.topP === "number" && Number.isFinite(s.topP)) {
+          existingCfg.topP = s.topP;
+          cfgMutated = true;
+        }
+        if (typeof s.topK === "number" && Number.isFinite(s.topK) && s.topK > 0) {
+          existingCfg.topK = Math.trunc(s.topK);
+          cfgMutated = true;
+        }
       }
       if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
-        existingCfg.maxOutputTokens = safeMaxTokens(s.maxTokens);
+        const budget = typeof thinkingCfg?.thinkingBudget === "number" && thinkingCfg.thinkingBudget > 0 ? thinkingCfg.thinkingBudget : 0;
+        existingCfg.maxOutputTokens = safeMaxTokens(s.maxTokens, Math.max(4096, budget + 2048));
         cfgMutated = true;
       }
       if (cfgMutated) {
@@ -1010,13 +1033,14 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     }
 
     if (api === "anthropic-messages" || api.includes("anthropic") || provider === "anthropic") {
-      const anthropicThinking = Boolean(next.thinking);
+      const thinkingObj = next.thinking && typeof next.thinking === "object" ? (next.thinking as { type?: string; budget_tokens?: number }) : undefined;
+      const anthropicThinking = Boolean(thinkingObj && thinkingObj.type !== "disabled") || /claude-(?:4\.[789]|5)|fable|mythos/i.test(modelId);
       if (!anthropicThinking) {
         if (typeof s.temperature === "number" && Number.isFinite(s.temperature)) {
           next.temperature = s.temperature;
+          delete next.top_p;
           mutated = true;
-        }
-        if (typeof s.topP === "number" && Number.isFinite(s.topP)) {
+        } else if (typeof s.topP === "number" && Number.isFinite(s.topP)) {
           next.top_p = s.topP;
           mutated = true;
         }
@@ -1026,14 +1050,15 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         }
       }
       if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
-        next.max_tokens = safeMaxTokens(s.maxTokens);
+        const budget = typeof thinkingObj?.budget_tokens === "number" && thinkingObj.budget_tokens > 0 ? thinkingObj.budget_tokens : 0;
+        next.max_tokens = safeMaxTokens(s.maxTokens, Math.max(4096, budget + 2048));
         mutated = true;
       }
       return mutated ? next : undefined;
     }
 
     if (api === "openai-responses") {
-      if (!isThinkingModel) {
+      if (!isThinkingModel && !next.reasoning) {
         if (typeof s.temperature === "number" && Number.isFinite(s.temperature)) {
           next.temperature = s.temperature;
           mutated = true;
@@ -1050,7 +1075,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       return mutated ? next : undefined;
     }
 
-    const isOpenAiReasoning = Boolean(next.reasoning_effort) || /^(?:o1|o3|o4|gpt-5)/i.test(modelId);
+    const isOpenAiReasoning = Boolean(next.reasoning_effort || next.reasoning) || /^(?:o1|o3|o4|gpt-5|gpt-6)\b/i.test(modelId);
     if (!isOpenAiReasoning) {
       if (typeof s.temperature === "number" && Number.isFinite(s.temperature)) {
         next.temperature = s.temperature;
@@ -1060,17 +1085,21 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         next.top_p = s.topP;
         mutated = true;
       }
-    }
-    if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
-      next.max_tokens = safeMaxTokens(s.maxTokens);
-      mutated = true;
-    }
-    if (typeof s.frequencyPenalty === "number" && Number.isFinite(s.frequencyPenalty)) {
-      next.frequency_penalty = s.frequencyPenalty;
-      mutated = true;
-    }
-    if (typeof s.presencePenalty === "number" && Number.isFinite(s.presencePenalty)) {
-      next.presence_penalty = s.presencePenalty;
+      if (typeof s.frequencyPenalty === "number" && Number.isFinite(s.frequencyPenalty)) {
+        next.frequency_penalty = s.frequencyPenalty;
+        mutated = true;
+      }
+      if (typeof s.presencePenalty === "number" && Number.isFinite(s.presencePenalty)) {
+        next.presence_penalty = s.presencePenalty;
+        mutated = true;
+      }
+      if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
+        next.max_tokens = safeMaxTokens(s.maxTokens);
+        mutated = true;
+      }
+    } else if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
+      next.max_completion_tokens = safeMaxTokens(s.maxTokens);
+      delete next.max_tokens;
       mutated = true;
     }
     return mutated ? next : undefined;
@@ -1239,7 +1268,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
           break;
         }
       }
-      commitTx({ kind: "hide_toggle", entryIds: Array.from(new Set(hideIds)), fingerprints: Array.from(new Set(hideFps)), hidden: true });
+      commitTx({ kind: "hide_toggle", entryIds: Array.from(new Set(hideIds)), fingerprints: Array.from(new Set(hideFps)), hidden: true, reason: "ooc" });
     }
 
     const prevLocBeforeDelta = state.location;
@@ -1272,6 +1301,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       allLoreEntries: getAllActiveLoreEntries(),
       state,
       isOocTurn: thisTurnOoc,
+      commitTx,
       pendingLoreRuntime,
     });
 
@@ -1300,23 +1330,27 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     if (!state.active || state.settlementMode !== "sidecar-light") return;
     if (lastTurnWasOoc || state.turn <= 0) return;
     if (lastSidecarSettledTurn === state.turn) return;
-    lastSidecarSettledTurn = state.turn;
+    const settledTurn = state.turn;
+    lastSidecarSettledTurn = settledTurn;
     const startEpoch = runtimeEpoch;
+    activeSidecarAbort?.abort();
+    const sidecarAbort = new AbortController();
+    activeSidecarAbort = sidecarAbort;
     try {
       const sidecarRegistry = activeCard ? buildEntityRegistry({ card: activeCard, extraCastCards, state }) : undefined;
       const sidecarOpts = {
         pi,
-        ctx,
+        ctx: { ...ctx, signal: sidecarAbort.signal },
         state,
         commitTx,
         registry: sidecarRegistry,
         getState: () => state,
-        isStale: () => runtimeEpoch !== startEpoch,
+        isStale: () => runtimeEpoch !== startEpoch || sidecarAbort.signal.aborted,
         lastUserText,
         lastAssistantText,
       };
       const committed = await runSidecarLightSettlement(sidecarOpts);
-      if (runtimeEpoch !== startEpoch) return;
+      if (runtimeEpoch !== startEpoch || sidecarAbort.signal.aborted) return;
       const sidecarStatus = (state as SessionRpState & { lastSidecarStatus?: unknown }).lastSidecarStatus;
       if (lastXRay && sidecarStatus !== undefined) {
         (lastXRay as ContextXRaySnapshot & { lastSidecarStatus?: unknown }).lastSidecarStatus = sidecarStatus;
@@ -1325,7 +1359,11 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         renderRpHud(ctx, state, activeCard, lastXRay);
       }
     } catch {
-      // Sidecar settlement is best-effort and must never break the main RP turn
+      if (runtimeEpoch === startEpoch && lastSidecarSettledTurn === settledTurn) {
+        lastSidecarSettledTurn = -1;
+      }
+    } finally {
+      if (activeSidecarAbort === sidecarAbort) activeSidecarAbort = null;
     }
   };
 
@@ -1414,10 +1452,23 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
 
   // Commit the stashed MemScene Memory Book chapter only after compaction actually succeeds
   pi.on("session_compact", (_event, ctx) => {
-    if (!state.active || !pendingCompactionBookEntry) return;
-    const entry = pendingCompactionBookEntry;
-    pendingCompactionBookEntry = null;
-    commitTx({ kind: "memory_book_upsert", entry });
+    if (!state.active) return;
+    if (pendingCompactionBookEntry) {
+      const entry = pendingCompactionBookEntry;
+      pendingCompactionBookEntry = null;
+      commitTx({ kind: "memory_book_upsert", entry });
+    }
+    commitTx({
+      kind: "state_checkpoint",
+      turn: state.turn,
+      day: state.day,
+      location: state.location,
+      era: state.era,
+      worldTimeLabel: state.worldTimeLabel,
+      presentNpcs: [...state.presentNpcs],
+      flags: { ...state.flags },
+      stats: Object.fromEntries(Object.entries(state.stats).map(([k, v]) => [k, { ...v }])),
+    });
     renderRpHud(ctx, state, activeCard, lastXRay);
   });
 

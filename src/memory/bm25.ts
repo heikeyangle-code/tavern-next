@@ -45,7 +45,7 @@ function pushCjkTokens(tokens: string[], segment: string): void {
   for (let i = 0; i < chars.length - 1; i++) {
     const a = chars[i]!;
     const b = chars[i + 1]!;
-    if (CJK_STOPWORDS.has(a) || CJK_STOPWORDS.has(b)) continue;
+    if (CJK_STOPWORDS.has(a) && CJK_STOPWORDS.has(b)) continue;
     const bg = a + b;
     if (CJK_BIGRAM_STOPWORDS.has(bg)) continue;
     tokens.push(bg);

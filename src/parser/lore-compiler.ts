@@ -192,6 +192,13 @@ function hasRedosRisk(pattern: string): boolean {
     i++;
   }
 
+  // Reject ungrouped polynomial backtracking (e.g. `.*.*`, `\w+\w+`, `\d+\d+`, `[a-z]+[a-z]+`) & repeated backreferences
+  if (/(?:\.[*+]|\\[wdsWDS][*+]|\[[^\]]+\][*+])\s*(?:\.[*+]|\\[wdsWDS][*+]|\[[^\]]+\][*+])/.test(pattern)) {
+    return true;
+  }
+  if (/\\[1-9][+*?{]/.test(pattern)) {
+    return true;
+  }
   return false;
 }
 
@@ -370,7 +377,10 @@ export function parseV3Decorators(content: string): ParsedDecorators {
         return true;
       case "depth": {
         const n = parseInt(arg, 10);
-        if (Number.isFinite(n) && n >= 0) result.depthOverride = n;
+        if (Number.isFinite(n) && n >= 0) {
+          result.depthOverride = n;
+          if (result.positionOverride === undefined) result.positionOverride = 4;
+        }
         return true;
       }
       case "reverse_depth": {
@@ -416,6 +426,9 @@ export function parseV3Decorators(content: string): ParsedDecorators {
     }
 
     const trimmed = line.trim();
+    if (!trimmed && result.rawDecorators.length === 0) {
+      continue;
+    }
     if (!trimmed.startsWith("@@")) {
       inHeader = false;
       lastPrimaryWasUnknown = false;
@@ -548,11 +561,9 @@ export function compileLoreBook(
     // Per-key ReDoS check: warn on risky regex keys while keeping `useRegex` enabled for safe keys
     // (`matchWorldInfoKey` enforces `isSafeRegexPattern(key)` per key and falls back to literal only for risky keys).
     const useRegex = dec.useRegexOverride ?? Boolean(raw.use_regex ?? ext.use_regex ?? false);
-    if (useRegex) {
-      for (const k of [...keys, ...secondaryKeys, ...excludeKeys]) {
-        if (!isSafeRegexPattern(k)) {
-          warnings.push(`世界书「${title}」含不安全或非法正则 "${k.slice(0, 40)}"，该键已自动降级为字面匹配`);
-        }
+    for (const k of [...keys, ...secondaryKeys, ...excludeKeys]) {
+      if ((useRegex || parseInlineRegexKey(k)) && !isSafeRegexPattern(k)) {
+        warnings.push(`世界书「${title}」含不安全或非法正则 "${k.slice(0, 40)}"，该键已自动降级为字面匹配`);
       }
     }
 
@@ -577,10 +588,10 @@ export function compileLoreBook(
             : undefined;
     const pinned = Boolean(raw.ignore_budget ?? raw.ignoreBudget ?? ext.ignore_budget ?? false);
 
-    const delay = toNumber(raw.delay ?? ext.delay, 0);
-    const stickyTurns = toNumber(raw.sticky ?? ext.sticky, 0);
-    const cooldownTurns = toNumber(raw.cooldown ?? ext.cooldown, 0);
-    const probability = toNumber(raw.probability ?? ext.probability, 100);
+    const delay = Math.max(0, toNumber(raw.delay ?? ext.delay, 0));
+    const stickyTurns = Math.max(0, toNumber(raw.sticky ?? ext.sticky, 0));
+    const cooldownTurns = Math.max(0, toNumber(raw.cooldown ?? ext.cooldown, 0));
+    const probability = Math.min(100, Math.max(0, toNumber(raw.probability ?? ext.probability, 100)));
     const useProbability = Boolean(raw.useProbability ?? ext.useProbability ?? probability < 100);
     const group =
       typeof (raw.group ?? ext.group) === "string" && String(raw.group ?? ext.group).trim()
@@ -620,8 +631,17 @@ export function compileLoreBook(
     const effectiveMinTurn = Math.max(delay, dec.minTurn ?? 0);
     if (effectiveMinTurn > 0) gate.minTurn = effectiveMinTurn;
     if (dec.everyNTurns !== undefined) gate.everyNTurns = dec.everyNTurns;
-    if (ext.gate && typeof ext.gate === "object") {
-      Object.assign(gate, ext.gate as GateCondition);
+    if (ext.gate && typeof ext.gate === "object" && !Array.isArray(ext.gate)) {
+      const allowedGateKeys = new Set([
+        "minTurn", "maxTurn", "everyNTurns", "requiredFlags", "forbiddenFlags",
+        "requiredLocations", "requiredNpcPresent", "statChecks", "cfsmChecks",
+        "requiredItems", "requiredEra",
+      ]);
+      for (const [gk, gv] of Object.entries(ext.gate as Record<string, unknown>)) {
+        if (allowedGateKeys.has(gk) && gk !== "__proto__" && gk !== "constructor" && gk !== "prototype") {
+          (gate as Record<string, unknown>)[gk] = gv;
+        }
+      }
     }
     const hasGate = Object.keys(gate).length > 0;
 

@@ -738,7 +738,7 @@ test("dsh-port-3: Unified rp_recall supports list/read/search & rp_history_recal
 
 test("dsh-port-4: Sidecar CAS stale-branch guard discards late settlement & CJK estimateTokens + reasoning-only stop", async () => {
   // Full CJK coverage (Han + Kana + Hangul)
-  assert.ok(estimateTokens("日本語テスト한국어中文") >= 14);
+  assert.ok(estimateTokens("日本語テスト한국어中文") >= 12);
 
   // Reasoning-only / empty stop detection
   assert.equal(

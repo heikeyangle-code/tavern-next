@@ -203,8 +203,27 @@ async function editPersonaStartingItems(
       const idx = opts.indexOf(pick) - 1;
       const chosen = items[idx];
       if (!chosen) continue;
-      const ok = await ctx.ui.confirm("删除初始物品？", `移除「${chosen.item} ×${chosen.qty}」？`);
-      if (ok) {
+      const act = await ctx.ui.select(`🎒 ${chosen.item} ×${chosen.qty}`, [
+        "🔢 修改数量",
+        "📝 修改备注",
+        "🗑 移除该物品",
+        "← 返回",
+      ]);
+      if (!act || act.startsWith("←")) continue;
+      if (act.startsWith("🔢")) {
+        const qtyRaw = await ctx.ui.input(`修改「${chosen.item}」初始数量`, String(chosen.qty));
+        if (qtyRaw === undefined) continue;
+        const qty = Math.max(1, Math.trunc(Number(qtyRaw.trim()) || 1));
+        persona.startingItems = items.map((it, i) => (i === idx ? { ...it, qty } : it));
+        changed = true;
+      } else if (act.startsWith("📝")) {
+        const noteRaw = await ctx.ui.input(`修改「${chosen.item}」备注`, chosen.note ?? "");
+        if (noteRaw === undefined) continue;
+        persona.startingItems = items.map((it, i) =>
+          i === idx ? { item: it.item, qty: it.qty, ...(noteRaw.trim() ? { note: noteRaw.trim() } : {}) } : it,
+        );
+        changed = true;
+      } else if (act.startsWith("🗑")) {
         persona.startingItems = items.filter((_, i) => i !== idx);
         changed = true;
       }

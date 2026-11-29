@@ -15,6 +15,8 @@ export interface RollCheckResult {
   total: number;
   dc?: number;
   success?: boolean;
+  /** PbtA / Blades in the Dark 3-tier outcome band: full success, partial success (cost/Devil's Bargain), or miss. */
+  tier?: "full_success" | "partial_success" | "miss";
   critical?: "nat_max" | "nat_min" | null;
 }
 
@@ -84,6 +86,19 @@ export function rollDiceCheck(options: {
           : total >= validDc
       : undefined;
 
+  let tier: RollCheckResult["tier"];
+  if (count === 2 && sides === 6 && !keepMode && validDc === undefined) {
+    tier = total >= 10 ? "full_success" : total >= 7 ? "partial_success" : "miss";
+  } else if (validDc !== undefined) {
+    if (success) {
+      tier = "full_success";
+    } else if (critical !== "nat_min" && total >= validDc - 3) {
+      tier = "partial_success";
+    } else {
+      tier = "miss";
+    }
+  }
+
   const keepSuffix = keepMode ? `${keepMode}${keepCount}` : "";
   const modSuffix = modifier > 0 ? `+${modifier}` : modifier < 0 ? `${modifier}` : "";
 
@@ -95,6 +110,7 @@ export function rollDiceCheck(options: {
     total,
     dc: validDc,
     success,
+    tier,
     critical,
   };
 }

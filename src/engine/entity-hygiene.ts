@@ -19,7 +19,7 @@ export const NON_CHARACTER_EXACT_RE =
   /^(?:world|global|env|environment|scene|system|meta|narrator|gm|dm|ai|default|unknown|none|null|undefined|n\/a|all|everyone|everybody|nobody|anybody|other|others|misc|general|info|status|stats|stat|state|data|vars?|flags?|clocks?|inventory|items?|equipment|skills?|quests?|missions?|events?|story|plot|timeline|time|date|weather|location|place|map|economy|money|gold|currency|faction|factions|guild|party|team|group|世界|全局|环境|场景|系统|旁白|叙事|主持人|默认|未知|无|无人|没有|空|大家|所有人|众人|全体|其他|信息|状态|状态栏|属性|数值|变量|标记|时钟|背包|物品|物品栏|道具|装备|技能|任务|主线|支线|事件|剧情|世界观|时间|日期|天气|地点|位置|地图|经济|金钱|金币|货币|资源|阵营|势力|派系|组织|公会|团队|队伍|关系|关系网|好感|好感度|规则|设置|进度|日志|记录|备注)$/i;
 
 const NON_CHARACTER_SUFFIX_RE =
-  /(?:模拟器|模组|剧本|世界|空间|指南|物语|风云|传说|纪元|编年史|计划|系统|合集|大全|市|省|县|镇|村|城|国|帝国|王国|公国|共和国|联邦|王朝|朝廷|政府|议会|法院|学院|大学|学校|医院|公司|集团|企业|协会|公会|商会|教团|教会|宗门|门派|帮派|部队|军团|警局|部门|厅|馆|店|铺|楼|阁|殿|宫|院|室|房|屋|街|巷|路|桥|港|站|山|岭|峰|谷|林|森|河|江|湖|海|岛|洞|窟|塔|堡|营|地|区|域|界|境|栏|表|单|录|志|图|谱|书|册|卷|章|节|幕)$/i;
+  /(?:模拟器|模组|剧本|世界|空间|指南|物语|风云|传说|纪元|编年史|计划|系统|合集|大全|帝国|王国|公国|共和国|联邦|王朝|朝廷|政府|议会|法院|学院|大学|学校|医院|公司|集团|企业|协会|公会|商会|教团|教会|宗门|门派|帮派|部队|军团|警局|部门|酒馆|旅馆|茶馆|医馆|书店|商店|商铺|客栈|城堡|高塔|山洞|洞窟|营地|市区|区域|境界|大厅|大殿|皇宫|王宫|大街|小巷|广场|港口|车站|状态栏|属性表|菜单|目录|图鉴|图谱|手册)$/i;
 
 const COMMON_CN_SURNAME_SINGLE_RE =
   /^[叶花萧苏白沈林陆顾周陈李王张赵楚谢柳江刘黄吴徐孙胡朱高何郭马罗梁宋郑韩唐冯于董程曹袁邓许傅曾彭吕卢蒋蔡魏薛余潘杜戴夏钟汪田任姜范方石姚谭廖邹熊金孟秦侯邵尹段雷黎史龙陶贺严温齐宁裴洛颜冷凌墨云风祁厉]/;

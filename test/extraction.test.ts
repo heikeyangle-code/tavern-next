@@ -428,5 +428,5 @@ test("Hardcore workflows: Zone 3 injects length/POV/anti-slop cues only when con
   assert.ok(styledZ3.includes("Length cue"));
   assert.ok(styledZ3.includes("POV cue"));
   assert.ok(styledZ3.includes("微微一笑"));
-  assert.ok(styledZ3.includes("眼底闪过一丝"));
+  assert.ok(styledZ3.includes("Keep sensory imagery fresh"));
 });

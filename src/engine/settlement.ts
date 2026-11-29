@@ -47,6 +47,7 @@ export function runDeterministicTurnSettlement(options: {
   allLoreEntries: CompiledLoreEntry[];
   state: SessionRpState;
   isOocTurn: boolean;
+  commitTx?: (tx: RpTxEntry) => void;
   pendingLoreRuntime?: {
     activatedIds: string[];
     sticky: Record<string, number>;
@@ -54,12 +55,16 @@ export function runDeterministicTurnSettlement(options: {
     consumedOneShots: string[];
   } | null;
 }): void {
-  const { pi, allLoreEntries, state, isOocTurn, pendingLoreRuntime } = options;
+  const { pi, allLoreEntries, state, isOocTurn, pendingLoreRuntime, commitTx } = options;
   if (!state.active || isOocTurn) return;
 
   const tickTx: RpTxEntry = { kind: "clock_tick", beatDelta: 1 };
-  pi.appendEntry(RP_ENTRY_TYPE, tickTx);
-  applyRpTx(state, tickTx);
+  if (commitTx) {
+    commitTx(tickTx);
+  } else {
+    pi.appendEntry(RP_ENTRY_TYPE, tickTx);
+    applyRpTx(state, tickTx);
+  }
 
   const baseSticky = pendingLoreRuntime?.sticky ?? state.loreSticky;
   const baseCooldown = pendingLoreRuntime?.cooldown ?? state.loreCooldown;

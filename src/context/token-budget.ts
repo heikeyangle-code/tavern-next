@@ -15,8 +15,8 @@ export function estimateTokens(text: string): number {
       // Surrogate-pair emojis / astral code points (~2 tokens each)
       tokens += 2;
     } else if (HAN_CHAR_RE.test(ch)) {
-      // Modern tokenizers (DeepSeek/GPT/Claude) average ~1.0 token per Han char
-      tokens += 1.0;
+      // 2026 flagship tokenizers average ~0.65 tokens per Han char
+      tokens += 0.65;
     } else if (KANA_CHAR_RE.test(ch)) {
       tokens += 1.4;
     } else if (HANGUL_CHAR_RE.test(ch)) {

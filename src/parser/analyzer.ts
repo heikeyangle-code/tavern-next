@@ -505,7 +505,9 @@ export function parseAnalyzeResponse(rawText: string, card: CompiledCard): Analy
           ? "public"
           : Array.isArray(r.witnessIds)
             ? r.witnessIds.map((w) => String(w).trim()).filter(Boolean)
-            : "public";
+            : typeof r.witnessIds === "string" && r.witnessIds.trim() && r.witnessIds.trim().toLowerCase() !== "public"
+              ? [r.witnessIds.trim()]
+              : "public";
       initialFacts.push({
         statement,
         entities,
@@ -545,7 +547,8 @@ export function parseAnalyzeResponse(rawText: string, card: CompiledCard): Analy
         const setFlags: Record<string, boolean> = {};
         if (pe.setFlags && typeof pe.setFlags === "object" && !Array.isArray(pe.setFlags)) {
           for (const [fk, fv] of Object.entries(pe.setFlags as Record<string, unknown>)) {
-            if (fk.trim() && typeof fv === "boolean") setFlags[fk.trim()] = fv;
+            const cleanFk = fk.trim();
+            if (cleanFk && cleanFk !== "__proto__" && cleanFk !== "constructor" && cleanFk !== "prototype" && typeof fv === "boolean") setFlags[cleanFk] = fv;
           }
         }
         const nextObjective = asOptStr(pe.nextObjective);
@@ -582,9 +585,10 @@ export function parseAnalyzeResponse(rawText: string, card: CompiledCard): Analy
   const entityAliases: Record<string, string[]> = {};
   if (parsed.entityAliases && typeof parsed.entityAliases === "object" && !Array.isArray(parsed.entityAliases)) {
     for (const [k, v] of Object.entries(parsed.entityAliases as Record<string, unknown>)) {
-      if (!k.trim() || !Array.isArray(v)) continue;
+      const cleanK = k.trim();
+      if (!cleanK || cleanK === "__proto__" || cleanK === "constructor" || cleanK === "prototype" || !Array.isArray(v)) continue;
       const aliases = v.map((x) => String(x).trim()).filter(Boolean);
-      if (aliases.length > 0) entityAliases[k.trim()] = aliases;
+      if (aliases.length > 0) entityAliases[cleanK] = aliases;
     }
   }
 
@@ -806,7 +810,7 @@ export async function analyzeGiantCardMultiPass(
   }
 
   const model = resolveSidecarModel(ctx, sidecarModelKey);
-  const passCount = rawDesc.length > 180_000 ? 3 : 2;
+  const passCount = Math.min(8, Math.max(2, Math.ceil(rawDesc.length / 70_000)));
   const chunkSize = Math.ceil(rawDesc.length / passCount);
 
   // Build 2-3 volume chunks aligned on paragraph/newline boundaries

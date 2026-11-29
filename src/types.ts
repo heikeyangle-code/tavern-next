@@ -986,7 +986,9 @@ export type RpTxEntry =
   | { kind: "persona_set"; persona: PersonaProfile }
   | { kind: "note_set"; note: DirectorNote }
   | { kind: "note_clear"; noteId?: string }
-  | { kind: "hide_toggle"; entryIds: string[]; fingerprints?: string[]; hidden: boolean }
+  | { kind: "hide_toggle"; entryIds: string[]; fingerprints?: string[]; hidden: boolean; reason?: "user" | "ooc" | "rewrite" | "reroll" | "archive" | "interlude" }
+  | { kind: "state_checkpoint"; turn: number; day: number; location: string; era: string; worldTimeLabel: string; presentNpcs: string[]; flags: Record<string, boolean>; stats: Record<string, Record<string, number | string | boolean>> }
+  | { kind: "world_snapshot_clear" }
   | { kind: "cast_set"; slugs: string[] }
   | { kind: "lore_toggle"; entryId: string; enabled: boolean }
   | { kind: "clock_tick"; beatDelta: number; worldTimeLabel?: string; dayDelta?: number; phase?: string }
@@ -1138,6 +1140,8 @@ export interface SessionRpState {
   notes: DirectorNote[];
   hiddenEntryIds: Set<string>;
   hiddenFingerprints: Set<string>;
+  systemHiddenEntryIds: Set<string>;
+  systemHiddenFingerprints: Set<string>;
   loreOverrides: Record<string, boolean>;
   loreSticky: Record<string, number>;
   loreCooldown: Record<string, number>;

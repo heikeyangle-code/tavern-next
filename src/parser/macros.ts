@@ -127,30 +127,18 @@ export function evaluateMacros(text: string, ctx: MacroContext): string {
     out = out.replace(/\{\{newline\}\}/gi, () => "\n");
     out = out.replace(/\{\{space\}\}/gi, () => " ");
 
-    // 4. World clock & recent message macros
-    if (ctx.worldTime !== undefined) {
-      out = out.replace(/\{\{(?:time|isotime)\}\}/gi, () => ctx.worldTime!);
-    }
-    if (ctx.worldDate !== undefined) {
-      out = out.replace(/\{\{(?:date|isodate|weekday)\}\}/gi, () => ctx.worldDate!);
-    }
-    if (ctx.idleDuration !== undefined) {
-      out = out.replace(/\{\{idle_duration\}\}/gi, () => ctx.idleDuration!);
-    }
-    if (ctx.lastUserMessage !== undefined) {
-      out = out.replace(/\{\{lastUserMessage\}\}/gi, () => ctx.lastUserMessage!);
-    }
-    if (ctx.lastCharMessage !== undefined) {
-      out = out.replace(/\{\{lastCharMessage\}\}/gi, () => ctx.lastCharMessage!);
-    }
+    // 4. World clock & recent message macros (default to "" so raw template syntax never leaks to LLM)
+    out = out.replace(/\{\{(?:time|isotime)\}\}/gi, () => ctx.worldTime ?? "");
+    out = out.replace(/\{\{(?:date|isodate|weekday)\}\}/gi, () => ctx.worldDate ?? "");
+    out = out.replace(/\{\{idle_duration\}\}/gi, () => ctx.idleDuration ?? "");
+    out = out.replace(/\{\{lastUserMessage\}\}/gi, () => ctx.lastUserMessage ?? "");
+    out = out.replace(/\{\{lastCharMessage\}\}/gi, () => ctx.lastCharMessage ?? "");
 
     // 5. {{outlet::name}} (World Info position=7 outlets)
-    if (ctx.outlets) {
-      out = out.replace(/\{\{outlet::([^{}]+)\}\}/gi, (_m, rawName: string) => {
-        const key = rawName.trim();
-        return ctx.outlets?.[key] ?? "";
-      });
-    }
+    out = out.replace(/\{\{outlet::([^{}]+)\}\}/gi, (_m, rawName: string) => {
+      const key = rawName.trim();
+      return ctx.outlets?.[key] ?? "";
+    });
 
     // 6. {{random::a::b}} / {{random:a,b,c}}
     out = out.replace(/\{\{random(::|:)([^{}]+)\}\}/gi, (_m, sep: string, body: string) => {

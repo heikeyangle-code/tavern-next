@@ -71,11 +71,14 @@ export function registerRpShortcuts(pi: PiExtensionAPI, handlers: RpShortcutHand
 
   // Always launch interactive shortcut UI non-blocking so mobile hosts (pi-android)
   // never hit the 30s `catalog.triggerShortcut` RPC timeout even when ctx.mode === "tui".
-  const SHORTCUT_BUSY_WATCHDOG_MS = 60_000;
+  const SHORTCUT_BUSY_WATCHDOG_MS = 20_000;
   let shortcutBusySince = 0;
   const runShortcut = (fn: (ctx: PiExtensionContext) => Promise<void>, ctx: PiExtensionContext): void => {
     const now = Date.now();
-    if (shortcutBusySince > 0 && now - shortcutBusySince < SHORTCUT_BUSY_WATCHDOG_MS) return;
+    if (shortcutBusySince > 0 && now - shortcutBusySince < SHORTCUT_BUSY_WATCHDOG_MS) {
+      ctx.ui?.notify?.("已有面板打开中，请先关闭当前弹窗。", "info");
+      return;
+    }
     shortcutBusySince = now;
     const token = now;
     void Promise.resolve(fn(ctx))

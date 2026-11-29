@@ -276,7 +276,8 @@ export function buildEpistemicProjection(options: {
     if (pcAliases.some((a) => a.toLowerCase() === low || (registry && registry.sameEntity(a, ps.actorId)))) {
       return false;
     }
-    return presentLower.size === 0 || presentLower.has(low) || (registry && state.presentNpcs.some((n) => registry.sameEntity(n, ps.actorId)));
+    if (presentLower.size === 0) return false;
+    return presentLower.has(low) || Boolean(registry && state.presentNpcs.some((n) => registry.sameEntity(n, ps.actorId)));
   });
 
   // PC inventory (merge "player" + persona.name without double counting)
@@ -318,22 +319,22 @@ export function buildEpistemicProjection(options: {
   // Active facts (getActiveFacts returns newest-first!)
   const allActiveFacts = getActiveFacts(state, registry);
   const pcKnownFacts = allActiveFacts
-    .filter(
-      (f) =>
-        isFactVisibleToActor(f, "player", registry) ||
-        isFactVisibleToActor(f, persona.name, registry),
-    )
+    .filter((f) => pcAliases.some((a) => isFactVisibleToActor(f, a, registry)))
     .slice(0, 14);
 
-  // Active commitments involving PC or present NPCs
+  // Active commitments: in PCView only expose commitments involving PC; DirectorView sees present NPCs too
   const activeCommitments = Array.from(state.commitments.values())
     .filter((c) => {
       if (c.status !== "active") return false;
-      const matchesActorOrTarget = (name: string) =>
-        pcAliases.some((a) => a.toLowerCase() === name.toLowerCase() || (registry && registry.sameEntity(a, name))) ||
+      const matchesPc = (name: string) =>
+        pcAliases.some((a) => a.toLowerCase() === name.toLowerCase() || (registry && registry.sameEntity(a, name)));
+      if (mode === "pc") {
+        return matchesPc(c.actor) || matchesPc(c.target);
+      }
+      const matchesPresent = (name: string) =>
         presentLower.has(name.toLowerCase()) ||
         (registry ? state.presentNpcs.some((n) => registry.sameEntity(n, name)) : false);
-      return matchesActorOrTarget(c.actor) || matchesActorOrTarget(c.target);
+      return matchesPc(c.actor) || matchesPc(c.target) || matchesPresent(c.actor) || matchesPresent(c.target);
     })
     .slice(0, 8);
 

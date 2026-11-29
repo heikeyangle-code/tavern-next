@@ -489,5 +489,5 @@ test("v9.0-3: persona_set detects voiceStyle edit, 1-turn condition survives sam
   }
   const { userPrompt } = buildConsolidationPrompt(st);
   assert.ok(userPrompt.includes("事件序号_50"), "Consolidator must include newest fact #50");
-  assert.ok(!userPrompt.includes("事件序号_1\n"), "Consolidator must drop oldest fact #1 when >40 facts");
+  assert.ok(userPrompt.includes("事件序号_1\n"), "Consolidator audits oldest zombie fact #1 alongside newest 40");
 });

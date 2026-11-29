@@ -506,7 +506,7 @@ test("7. Memory Books, Storylets, Scene Objective, Inner Monologue & RoleMemo Du
   assert.ok(z3.includes("第一卷·药庐初遇"));
   assert.ok(z3.includes("山道塌方危机"));
   assert.ok(z3.includes("嘴上嫌弃对方鲁莽"));
-  assert.ok(z3.includes("<thought>"));
+  assert.ok(z3.includes("<rp_inner_voice>"));
 });
 
 test("8. Reversible State Audit Log & 1-click Undo restores stats, inventory & location", () => {

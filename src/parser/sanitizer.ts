@@ -67,7 +67,7 @@ export function stripBalancedStyledHtmlContainers(
   let text = input;
   let guard = 0;
 
-  while (guard++ < 64) {
+  while (guard++ < 512) {
     const m = STYLED_CONTAINER_OPEN.exec(text);
     if (!m || m.index === undefined) break;
 
@@ -165,10 +165,9 @@ export function isFrontendRegexScript(script: Record<string, unknown>): boolean 
   const replace = typeof script.replaceString === "string" ? script.replaceString : "";
   // Pure cleanup scripts (empty replacement) strip unwanted tags rather than injecting frontend HTML/CSS/JS
   if (replace.trim() === "") return false;
-  const find = typeof script.findRegex === "string" ? script.findRegex : "";
-  const combined = `${find}\n${replace}`;
+  // Check ONLY `replace` for injected frontend HTML/CSS/JS so cleanup scripts stripping HTML into plain text are preserved.
   return /<(?:div|span|style|script|iframe|table|details|svg|button|input)\b|\bstyle\s*=|\bclass\s*=|display\s*:\s*(?:flex|grid)|TavernHelper|UpdateVariable/i.test(
-    combined,
+    replace,
   );
 }
 
@@ -217,7 +216,7 @@ export function applyDisplayRegexRules(
       }
     }
 
-    if (pattern !== rule.pattern && !isSafeRegexPattern(pattern)) {
+    if (!isSafeRegexPattern(pattern) || out.length > 200_000) {
       continue;
     }
 

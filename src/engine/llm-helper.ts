@@ -15,23 +15,30 @@ export interface RegistryLlmRequest {
   userPrompt: string;
   maxTokens?: number;
   signal?: AbortSignal;
+  /** Optional request timeout in ms (defaults to 60000ms). */
+  timeoutMs?: number;
   /** If true (default), strip `<think>...</think>` blocks from returned text. */
   stripThinking?: boolean;
 }
 
-/** Strip model reasoning blocks (`<think>`, `<thinking>`, `<thought>`, `<reasoning>`) safely without losing actual output. */
+/** Strip model reasoning blocks (`<think>`, `<thinking>`, `<thought>`, `<reasoning>`, `<redacted_reasoning>`) safely. */
 export function stripThinkingBlocks(raw: string): string {
   if (!raw) return "";
   let text = raw
     .replace(/<think\b[^>]*>[\s\S]*?<\/think\s*>/gi, "")
     .replace(/<thinking\b[^>]*>[\s\S]*?<\/thinking\s*>/gi, "")
     .replace(/<thought\b[^>]*>[\s\S]*?<\/thought\s*>/gi, "")
-    .replace(/<reasoning\b[^>]*>[\s\S]*?<\/reasoning\s*>/gi, "");
+    .replace(/<reasoning\b[^>]*>[\s\S]*?<\/reasoning\s*>/gi, "")
+    .replace(/<redacted_reasoning\b[^>]*>[\s\S]*?<\/redacted_reasoning\s*>/gi, "");
 
-  // Handle unclosed `<think>` / `<thought>` if a model ran out of tokens mid-thought (never leak raw CoT!)
-  const unclosedIdx = text.search(/<(?:think|thinking|thought|reasoning)\b[^>]*>/i);
+  // Handle unclosed reasoning tags if a model ran out of tokens mid-thought (never leak raw CoT!)
+  const unclosedIdx = text.search(/<(?:think|thinking|reasoning|redacted_reasoning)\b[^>]*>/i);
   if (unclosedIdx >= 0) {
     text = text.slice(0, unclosedIdx).trim();
+  }
+  const unclosedThought = text.search(/^\s*<thought\b[^>]*>/i);
+  if (unclosedThought >= 0) {
+    text = "";
   }
   return text.trim();
 }
@@ -116,11 +123,13 @@ export function extractJsonObject<T = Record<string, unknown>>(raw: string): T |
   // Prefer the largest valid JSON object (avoids tiny incidental `{}` snippets in prose)
   candidates.sort((a, b) => b.length - a.length);
   for (const cand of candidates) {
-    try {
-      const parsed = JSON.parse(cand);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as T;
-    } catch {
-      // continue
+    for (const attempt of [cand, cand.replace(/,\s*([}\]])/g, "$1")]) {
+      try {
+        const parsed = JSON.parse(attempt);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as T;
+      } catch {
+        // continue
+      }
     }
   }
 
@@ -231,16 +240,45 @@ export async function completeWithRegistry(
     }
     options.maxTokens = resolvedMax;
   }
-  if (req.signal ?? ctx.signal) options.signal = req.signal ?? ctx.signal;
+  const baseSignal = req.signal ?? ctx.signal;
+  const timeoutMs = req.timeoutMs ?? 60_000;
+  const timeoutSignal =
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" && timeoutMs > 0
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+  const combinedSignal =
+    baseSignal && timeoutSignal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([baseSignal, timeoutSignal])
+      : baseSignal ?? timeoutSignal;
+  if (combinedSignal) options.signal = combinedSignal;
+
+  const attemptCall = async (): Promise<string> => {
+    let out = "";
+    if (typeof reg.streamSimple === "function") {
+      try {
+        const stream = reg.streamSimple(model, context, options);
+        const finalMsg = await stream.result();
+        out = extractTextFromResponse(finalMsg);
+      } catch (err) {
+        if (combinedSignal?.aborted || typeof reg.complete !== "function") throw err;
+      }
+    }
+    if (!out && typeof reg.complete === "function") {
+      const resp = await reg.complete(model, context, options);
+      out = extractTextFromResponse(resp);
+    }
+    return out;
+  };
 
   let raw = "";
-  if (typeof reg.streamSimple === "function") {
-    const stream = reg.streamSimple(model, context, options);
-    const finalMsg = await stream.result();
-    raw = extractTextFromResponse(finalMsg);
-  } else if (typeof reg.complete === "function") {
-    const resp = await reg.complete(model, context, options);
-    raw = extractTextFromResponse(resp);
+  try {
+    raw = await attemptCall();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isTransient = !combinedSignal?.aborted && /(?:429|500|502|503|504|rate.?limit|overloaded|econnreset|etimedout)/i.test(msg);
+    if (!isTransient) throw err;
+    await new Promise((r) => setTimeout(r, 600));
+    raw = await attemptCall();
   }
 
   return req.stripThinking === false ? raw : stripThinkingBlocks(raw);
