@@ -1385,7 +1385,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
               display: false,
               details: { kind: "leak_recovery" },
             },
-            { triggerTurn: true },
+            { triggerTurn: true, deliverAs: "followUp" },
           );
           return;
         }

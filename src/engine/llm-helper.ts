@@ -8,7 +8,7 @@
  *  - Prefers `ctx.modelRegistry.streamSimple(model, context, options).result()` and cleanly falls back to `.complete()`.
  */
 
-import type { PiContentBlock, PiExtensionAPI, PiExtensionContext, PiModelDescriptor, PiUsageRecord } from "../types.js";
+import type { PiAppendUsageRecord, PiContentBlock, PiExtensionAPI, PiExtensionContext, PiModelDescriptor, PiUsageRecord } from "../types.js";
 
 export interface RegistryLlmRequest {
   systemPrompt?: string;
@@ -216,13 +216,65 @@ function extractUsageFromResponse(resp: unknown, model: unknown): PiUsageRecord 
   return rec;
 }
 
-/** Report out-of-band LLM usage (sidecar / background calls) via Pi SDK's `pi.appendUsage()`. */
-export function reportOutOfBandUsage(pi: PiExtensionAPI | undefined, usage: PiUsageRecord | undefined): void {
-  if (!pi || typeof pi.appendUsage !== "function" || !usage) return;
+function finiteNum(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+/**
+ * Report out-of-band LLM usage (sidecar / background calls) via Pi SDK's official
+ * `pi.appendUsage({ kind, provider, model, usage, note })` contract.
+ * Passing a flat usage object without the nested `usage` field corrupts session JSONL
+ * and breaks `session.getSessionStats()` (`reading 'input'`).
+ */
+export function reportOutOfBandUsage(
+  pi: PiExtensionAPI | undefined,
+  usage: PiUsageRecord | undefined,
+  meta?: { kind?: string; note?: string },
+): void {
+  if (!pi || typeof pi.appendUsage !== "function" || !usage || typeof usage !== "object") return;
+  const input = finiteNum(usage.input);
+  const output = finiteNum(usage.output);
+  const cacheRead = finiteNum(usage.cacheRead);
+  const cacheWrite = finiteNum(usage.cacheWrite);
+  const totalTokens = finiteNum(usage.totalTokens) || input + output + cacheRead + cacheWrite;
+  if (totalTokens <= 0 && input <= 0 && output <= 0) return;
+
+  const rawCost = usage.cost && typeof usage.cost === "object" ? usage.cost : undefined;
+  const costInput = finiteNum(rawCost?.input);
+  const costOutput = finiteNum(rawCost?.output);
+  const costCacheRead = finiteNum(rawCost?.cacheRead);
+  const costCacheWrite = finiteNum(rawCost?.cacheWrite);
+  const costTotal = finiteNum(rawCost?.total) || costInput + costOutput + costCacheRead + costCacheWrite;
+
+  const provider = typeof usage.provider === "string" && usage.provider.trim() ? usage.provider.trim() : "unknown";
+  const model = typeof usage.model === "string" && usage.model.trim() ? usage.model.trim() : "unknown";
+  const kind = meta?.kind && meta.kind.trim() ? meta.kind.trim() : "rp_sidecar";
+
+  const record: PiAppendUsageRecord = {
+    kind,
+    provider,
+    model,
+    usage: {
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      totalTokens,
+      cost: {
+        input: costInput,
+        output: costOutput,
+        cacheRead: costCacheRead,
+        cacheWrite: costCacheWrite,
+        total: costTotal,
+      },
+    },
+    ...(meta?.note && meta.note.trim() ? { note: meta.note.trim() } : {}),
+  };
+
   try {
-    pi.appendUsage(usage);
+    pi.appendUsage(record);
   } catch {
-    // Non-fatal: older host builds may reject extended usage fields
+    // Non-fatal: older host builds may not support appendUsage
   }
 }
 

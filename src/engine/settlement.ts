@@ -248,7 +248,7 @@ export async function runSidecarLightSettlement(options: {
       maxTokens: 2048,
       signal: ctx.signal,
     });
-    reportOutOfBandUsage(pi, llmRes.usage);
+    reportOutOfBandUsage(pi, llmRes.usage, { kind: "rp_sidecar", note: "segment_settlement" });
     const rawText = llmRes.text;
     if (!rawText) {
       state.lastSidecarStatus = { turn: state.turn, ok: false, summary: "empty sidecar response" };

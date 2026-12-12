@@ -189,6 +189,28 @@ export interface PiUsageRecord {
   [key: string]: unknown;
 }
 
+/** Official Pi SDK `pi.appendUsage(record)` UsageEntry payload. */
+export interface PiAppendUsageRecord {
+  kind: string;
+  provider: string;
+  model: string;
+  usage: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    totalTokens: number;
+    cost: {
+      input: number;
+      output: number;
+      cacheRead: number;
+      cacheWrite: number;
+      total: number;
+    };
+  };
+  note?: string;
+}
+
 export interface PiToolDefinition {
   name: string;
   label: string;
@@ -259,8 +281,7 @@ export interface PiExtensionAPI {
   getAllTools?(): Array<{ name: string; [key: string]: unknown }>;
   setActiveTools(names: string[]): void;
   appendEntry(customType: string, data: unknown): void;
-  appendUsage?(usage: PiUsageRecord): void;
-  setSessionName?(name: string): void;
+  appendUsage?(record: PiAppendUsageRecord): void;
   sendMessage(
     message: { customType: string; content: string | PiContentBlock[]; display: boolean; details?: unknown },
     options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },

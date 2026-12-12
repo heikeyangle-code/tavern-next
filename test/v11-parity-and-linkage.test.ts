@@ -1,3 +1,4 @@
+import { reportOutOfBandUsage } from "../src/engine/llm-helper.js";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -448,4 +449,38 @@ describe("v11 Same-Model Dual-Pass Optimal Defaults", () => {
     const multiTools = getDesiredRpTools(state, null, 0);
     assert.ok(multiTools.includes("rp_npc_deliberate"), "default sidecar-light must unlock isolated NPC deliberation");
   });
+});
+
+it("reportOutOfBandUsage emits nested Pi SDK UsageEntry payload (prevents getSessionStats reading 'input' crash)", () => {
+  const captured: unknown[] = [];
+  const fakePi = {
+    appendUsage(record: unknown) {
+      captured.push(record);
+    },
+  } as any;
+
+  reportOutOfBandUsage(
+    fakePi,
+    { input: 1200, output: 180, cacheRead: 400, provider: "deepseek", model: "deepseek-flash" },
+    { kind: "rp_sidecar", note: "segment_settlement" },
+  );
+
+  assert.equal(captured.length, 1);
+  const entry = captured[0] as any;
+  assert.equal(entry.kind, "rp_sidecar");
+  assert.equal(entry.provider, "deepseek");
+  assert.equal(entry.model, "deepseek-flash");
+  assert.equal(entry.note, "segment_settlement");
+  assert.equal(typeof entry.usage, "object");
+  assert.equal(entry.usage.input, 1200);
+  assert.equal(entry.usage.output, 180);
+  assert.equal(entry.usage.cacheRead, 400);
+  assert.equal(entry.usage.cacheWrite, 0);
+  assert.equal(entry.usage.totalTokens, 1780);
+  assert.equal(entry.usage.cost.input, 0);
+  assert.equal(entry.usage.cost.total, 0);
+
+  // Zero-token / empty records must be skipped cleanly
+  reportOutOfBandUsage(fakePi, { provider: "deepseek", model: "deepseek-flash" });
+  assert.equal(captured.length, 1);
 });

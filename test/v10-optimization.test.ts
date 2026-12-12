@@ -10,7 +10,7 @@ import { runSidecarLightSettlement } from "../src/engine/settlement.js";
 import { attachZone3ToMessages, buildZone1FrozenPrefix, buildZone3TransientTail } from "../src/context/zone-builder.js";
 import { registerRpTools } from "../src/tools/rp-tools.js";
 import { FULL_RP_TOOLS, getDesiredRpTools } from "../src/index.js";
-import type { PiExtensionAPI, PiExtensionContext, PiMessage, PiToolDefinition, PiUsageRecord, RpTxEntry } from "../src/types.js";
+import type { PiExtensionAPI, PiExtensionContext, PiMessage, PiToolDefinition, PiAppendUsageRecord, RpTxEntry } from "../src/types.js";
 
 function makeMockCard() {
   return compileCharacterCard(
@@ -235,10 +235,10 @@ test("v10-4: Drift-Guard catches silent state desync & Sidecar reports out-of-ba
   assert.equal(dOoc.shouldCatchup, false);
 
   // Sidecar reports out-of-band usage via pi.appendUsage
-  const recordedUsage: PiUsageRecord[] = [];
+  const recordedUsage: PiAppendUsageRecord[] = [];
   const committed: RpTxEntry[] = [];
   const mockPi = {
-    appendUsage: (u: PiUsageRecord) => recordedUsage.push(u),
+    appendUsage: (u: PiAppendUsageRecord) => recordedUsage.push(u),
   } as unknown as PiExtensionAPI;
   const mockCtx = {
     model: { provider: "mock", id: "mock-mini" },
@@ -266,7 +266,12 @@ test("v10-4: Drift-Guard catches silent state desync & Sidecar reports out-of-ba
   });
   assert.ok(count > 0);
   assert.equal(recordedUsage.length, 1);
-  assert.equal(recordedUsage[0]!.totalTokens, 250);
+  assert.equal(recordedUsage[0]!.kind, "rp_sidecar");
+  assert.equal(recordedUsage[0]!.provider, "mock");
+  assert.equal(recordedUsage[0]!.model, "mock-mini");
+  assert.equal(recordedUsage[0]!.usage.input, 200);
+  assert.equal(recordedUsage[0]!.usage.output, 50);
+  assert.equal(recordedUsage[0]!.usage.totalTokens, 250);
   assert.equal(state.location, "后院密室");
 });
 

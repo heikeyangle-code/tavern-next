@@ -198,7 +198,7 @@ export async function runMemoryConsolidator(
     maxTokens: 2048,
     signal: ctx.signal,
   });
-  reportOutOfBandUsage(pi, res.usage);
+  reportOutOfBandUsage(pi, res.usage, { kind: "rp_consolidator", note: "memory_consolidation" });
   return parseConsolidationResponse(res.text, state);
 }
 
