@@ -384,17 +384,17 @@ test("5. Official Pi hooks: session_switch, {{lastCharMessage}} on rp:greeting, 
     const lastUserContent = String(ctxRes.messages[ctxRes.messages.length - 1].content);
     assert.ok(lastUserContent.includes("衔接上一句：海雾漫过灯塔石阶。"));
 
-    // before_provider_request: OFF by default -> does not mutate payload
-    const untouched = await h.emit("before_provider_request", { payload: { model: "gpt-4.1", temperature: 0.5 } });
-    assert.equal(untouched, undefined);
-
-    // Enable applyPresetSampling -> mutates temperature/top_p/max_tokens cleanly
-    h.pi.appendEntry(RP_ENTRY_TYPE, { kind: "config_patch", applyPresetSampling: true } satisfies RpTxEntry);
-    await h.emit("session_tree");
+    // before_provider_request: ON by default when a preset is active -> mutates temperature/top_p/max_tokens cleanly
     const patched = await h.emit("before_provider_request", { payload: { model: "gpt-4.1", temperature: 0.5 } });
     assert.equal(patched.temperature, 0.92);
     assert.equal(patched.top_p, 0.95);
     assert.equal(patched.max_tokens, 1200);
+
+    // Explicitly disabling applyPresetSampling -> leaves payload untouched
+    h.pi.appendEntry(RP_ENTRY_TYPE, { kind: "config_patch", applyPresetSampling: false } satisfies RpTxEntry);
+    await h.emit("session_tree");
+    const untouched = await h.emit("before_provider_request", { payload: { model: "gpt-4.1", temperature: 0.5 } });
+    assert.equal(untouched, undefined);
 
     // Markdown transformer skips streaming & thinking, formats <thought> when complete
     assert.equal(h.markdownTransformers.length, 1);

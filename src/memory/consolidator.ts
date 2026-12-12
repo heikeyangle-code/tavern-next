@@ -9,9 +9,9 @@
  *  - Runs on-demand (zero per-turn latency) to cure 80–200+ turn memory drift & stale foresights.
  */
 
-import type { PiExtensionContext, RpTxEntry, SessionRpState } from "../types.js";
+import type { PiExtensionAPI, PiExtensionContext, RpTxEntry, SessionRpState } from "../types.js";
 import { getActiveFacts } from "./bitemporal.js";
-import { completeWithRegistry, extractJsonObject, resolveSidecarModel } from "../engine/llm-helper.js";
+import { completeWithRegistryDetailed, extractJsonObject, reportOutOfBandUsage, resolveSidecarModel } from "../engine/llm-helper.js";
 
 export interface SupersededFactProposal {
   factId: string;
@@ -185,19 +185,21 @@ export async function runMemoryConsolidator(
   ctx: PiExtensionContext,
   state: SessionRpState,
   sidecarModelKey?: string,
+  pi?: PiExtensionAPI,
 ): Promise<ConsolidationPlan> {
   const { systemPrompt, userPrompt, eligibleFactCount, eligibleHookCount } = buildConsolidationPrompt(state);
   if (eligibleFactCount + eligibleHookCount < 2) {
     return { supersededFacts: [], paidOffHooks: [], contradictions: [] };
   }
   const model = resolveSidecarModel(ctx, sidecarModelKey);
-  const raw = await completeWithRegistry(ctx, model, {
+  const res = await completeWithRegistryDetailed(ctx, model, {
     systemPrompt,
     userPrompt,
     maxTokens: 2048,
     signal: ctx.signal,
   });
-  return parseConsolidationResponse(raw, state);
+  reportOutOfBandUsage(pi, res.usage);
+  return parseConsolidationResponse(res.text, state);
 }
 
 export function applyConsolidationPlan(

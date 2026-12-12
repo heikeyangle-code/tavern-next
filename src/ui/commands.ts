@@ -114,7 +114,7 @@ const SUBCOMMANDS: Array<{ value: string; description: string }> = [
   { value: "cast", description: "管理多角色同场共演" },
   { value: "preset", description: "加载或关闭酒馆预设" },
   { value: "hud", description: "切换 HUD 显示模式 (minimal / full / off)" },
-  { value: "mode", description: "切换后台结算模式 (tool-assisted / sidecar-light / off)" },
+  { value: "mode", description: "切换后台结算模式 (tool-assisted / full-tools / sidecar-light / off)" },
   { value: "raw", description: "切换原味直通模式（跳过酒馆前端壳剥离）" },
   { value: "keys", description: `查看 ${RP_SHORTCUT_LIST.length} 项核心 RP 快捷键速查表` },
   { value: "exit", description: "彻底退出当前会话 RP 模式" },
@@ -309,7 +309,7 @@ export function registerRpCommands(pi: PiExtensionAPI, rt: RpRuntimeHandle): voi
           .map((m) => ({ value: `pace ${m}`, label: m }));
       }
       if (sub === "mode") {
-        return ["tool-assisted", "sidecar-light", "off"]
+        return ["tool-assisted", "full-tools", "sidecar-light", "off"]
           .filter((m) => m.startsWith(rest))
           .map((m) => ({ value: `mode ${m}`, label: m }));
       }

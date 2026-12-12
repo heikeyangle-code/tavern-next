@@ -1,10 +1,12 @@
 /**
- * Mobile-First Context-Adaptive Minimal & Full HUD renderer using Pi official `ctx.ui.setStatus` and `ctx.ui.setWidget`.
+ * Mobile-First Context-Adaptive Minimal & Full HUD renderer (v11 — Zero-Clutter Redesign).
  *
- * v5 Mobile-First Enhancements:
- *  - Display-column aware clamping (`<= 44` cols) so 36–48 col mobile screens never clip or wrap awkwardly.
- *  - Zero internal implementation noise (no KV-Cache counters or command-spam footers).
- *  - Unobtrusive `⚠同步` indicator when background Sidecar sync fails.
+ * Uses Pi's official `ctx.ui.setStatus` and `ctx.ui.setWidget`:
+ *  - Display-column aware clamping (`<= 44` cols) so 36–48 col mobile screens never clip awkwardly.
+ *  - Zero redundant badges (eliminates duplicate `⚔R{n}` and default `节奏:均衡` clutter).
+ *  - Context-adaptive visibility: only surfaces active, scene-relevant signals (urgent due commitments,
+ *    high-heat faction alerts, active encounters/conditions/rolls, present-NPC CFSM/stats, clocks).
+ *  - Clean 3-band hierarchy: Scene Header -> Active Situation -> Character & World State.
  */
 
 import type {
@@ -79,7 +81,7 @@ export function formatRpStatusLine(
   const turnSeg = `T${state.turn}`;
   const sidecarFailSeg = getSidecarFailed(state) ? "⚠同步" : null;
 
-  // Priority-ordered scene segments (session name already shows card name, so omit card name here)
+  // Priority-ordered scene segments (session title already shows card name)
   const optionalSegs: string[] = [];
   if (state.encounter) optionalSegs.push(`⚔R${state.encounter.round}`);
   if (state.currentPersona.disguise?.active && state.currentPersona.disguise.coverName) {
@@ -91,6 +93,14 @@ export function formatRpStatusLine(
 
   const condCount = Object.keys(state.conditions).length;
   if (condCount > 0) optionalSegs.push(`⚡${condCount}`);
+
+  const dueCommits = Array.from(state.commitments.values()).filter(
+    (c) => c.status === "active" && c.dueTurn !== undefined && c.dueTurn <= state.turn + 1,
+  ).length;
+  if (dueCommits > 0) optionalSegs.push(`⏰${dueCommits}`);
+
+  const hotFactions = Object.values(state.factions).filter((f) => f.heat >= 4).length;
+  if (hotFactions > 0) optionalSegs.push(`🔥${hotFactions}`);
 
   const activeFlags = Object.values(state.flags).filter(Boolean).length;
   if (activeFlags > 0) optionalSegs.push(`🚩${activeFlags}`);
@@ -138,7 +148,7 @@ export function buildHudRawLines(
 ): string[] {
   const lines: string[] = [];
 
-  // Split header cleanly across short lines for narrow mobile widths (omit card name; session title already shows it)
+  // === Band 1: Scene Header ===
   const headerSegments = [state.era, state.worldTimeLabel, `T${state.turn}`].filter(Boolean);
   lines.push(`╭─ ◆ ${headerSegments.join(" · ")}`);
 
@@ -158,32 +168,49 @@ export function buildHudRawLines(
     lines.push(`│ ${npcPart}`);
   }
 
+  // Only emit meta line when at least one non-default / noteworthy tag is active (no redundant ⚔R or 节奏:均衡 noise!)
   const openHooks = Array.from(state.foresights.values()).filter((h) => h.status === "open").length;
-  const activeFlagNames = Object.entries(state.flags).filter(([, v]) => Boolean(v)).map(([k]) => k);
   const activeDisguise = state.currentPersona.disguise?.active ? state.currentPersona.disguise : null;
   const metaParts = [
     getSidecarFailed(state) ? "⚠同步" : null,
-    activeDisguise ? `🎭${activeDisguise.coverName}(${state.currentPersona.name})` : `扮演:${state.currentPersona.name}`,
+    activeDisguise ? `🎭${activeDisguise.coverName}(${state.currentPersona.name})` : null,
     xray && xray.blindSpotCount > 0 ? `🔒盲区:${xray.blindSpotCount}` : null,
-    state.encounter ? `⚔R${state.encounter.round}` : null,
-    `节奏:${PACING_LABEL[state.pacingMode]}`,
+    state.pacingMode !== "balanced" ? `节奏:${PACING_LABEL[state.pacingMode]}` : null,
     openHooks > 0 ? `伏笔:${openHooks}` : null,
     state.memoryBooks.size > 0 ? `记忆书:${state.memoryBooks.size}` : null,
     state.activeCharacters.length > 1 ? `共演:${state.activeCharacters.length}卡` : null,
     state.innerMonologue ? "💭内心戏" : null,
   ].filter(Boolean);
-  lines.push(`│ ${metaParts.join(" · ")}`);
-
-  if (activeFlagNames.length > 0) {
-    lines.push(`│ 🚩 标记  ${activeFlagNames.slice(0, 5).join(" · ")}${activeFlagNames.length > 5 ? ` (+${activeFlagNames.length - 5})` : ""}`);
+  if (metaParts.length > 0) {
+    lines.push(`│ ${metaParts.join(" · ")}`);
   }
 
+  // === Band 2: Active Situation (highest gameplay salience) ===
   if (state.encounter) {
     lines.push(`│ ⚔ 遭遇  R${state.encounter.round} ${state.encounter.title}${state.encounter.stakes ? ` · ${state.encounter.stakes}` : ""}`);
   }
 
   if (state.sceneObjective) {
     lines.push(`│ 🎯 目标  ${state.sceneObjective}`);
+  }
+
+  // Recent dice roll result (shown for current/last turn)
+  if (state.lastRoll && state.turn - state.lastRoll.turn <= 1) {
+    const r = state.lastRoll;
+    const validDc = typeof r.dc === "number" && Number.isFinite(r.dc);
+    const badge =
+      r.critical === "nat_max"
+        ? "大成功★"
+        : r.critical === "nat_min"
+          ? "大失败✖"
+          : (r as { outcomeTier?: string }).outcomeTier === "partial_success"
+            ? "代价成功◐"
+            : validDc && r.success === true
+              ? "成功✓"
+              : validDc && r.success === false
+                ? "失败✗"
+                : "";
+    lines.push(`│ 🎲 检定  ${r.expression} → ${r.total}${validDc ? `/DC${r.dc}` : ""}${badge ? ` · ${badge}` : ""}`);
   }
 
   // Active timed/persistent Conditions (Buff/Debuff)
@@ -196,29 +223,37 @@ export function buildHudRawLines(
     lines.push(`│ ⚡ 效果  ${condText}${condList.length > 4 ? ` (+${condList.length - 4})` : ""}`);
   }
 
-  // Recent dice roll result (shown for current/last turn)
-  if (state.lastRoll && state.turn - state.lastRoll.turn <= 1) {
-    const r = state.lastRoll;
-    const validDc = typeof r.dc === "number" && Number.isFinite(r.dc);
-    const badge =
-      r.critical === "nat_max"
-        ? "大成功★"
-        : r.critical === "nat_min"
-          ? "大失败✖"
-          : validDc && r.success === true
-            ? "成功✓"
-            : validDc && r.success === false
-              ? "失败✗"
-              : "";
-    lines.push(`│ 🎲 检定  ${r.expression} → ${r.total}${validDc ? `/DC${r.dc}` : ""}${badge ? ` · ${badge}` : ""}`);
+  // Urgent Commitments (due now or next turn)
+  const dueCommitments = Array.from(state.commitments.values()).filter(
+    (c) => c.status === "active" && c.dueTurn !== undefined && c.dueTurn <= state.turn + 1,
+  );
+  if (dueCommitments.length > 0) {
+    const cText = dueCommitments
+      .slice(0, 2)
+      .map((c) => `${c.target}:${clampSeg(c.promise, 14)}(T${c.dueTurn})`)
+      .join(" · ");
+    lines.push(`│ ⏰ 约定  ${cText}`);
   }
 
-  // Triggered Storylets (smart adaptive: only shown when at least 1 storylet is live)
+  // High-Heat Factions (heat >= 4)
+  const hotFactions = Object.values(state.factions)
+    .filter((f) => f.heat >= 4)
+    .sort((a, b) => b.heat - a.heat);
+  if (hotFactions.length > 0) {
+    const fText = hotFactions
+      .slice(0, 2)
+      .map((f) => `${f.name} 警觉${f.heat}/6(${f.stance})`)
+      .join(" · ");
+    lines.push(`│ 🔥 局势  ${fText}`);
+  }
+
+  // Triggered Storylets
   const liveStorylets = evaluateActiveStorylets(state);
   if (liveStorylets.length > 0) {
     lines.push(`│ 🃏 剧情  ${liveStorylets.slice(0, 2).map((s) => s.title).join(" · ")}`);
   }
 
+  // === Band 3: Actors & World State ===
   const presentSet = new Set(state.presentNpcs.map((n) => n.toLowerCase()));
   const rankActor = (actor: string): number => {
     if (actor === "player") return 1;
@@ -281,6 +316,7 @@ export function buildHudRawLines(
     lines.push(`│ 物品  ${shown}${extra}`);
   }
 
+  // Active Clocks
   const activeClocks = Object.values(state.clocks).filter((c) => !c.completed);
   if (activeClocks.length > 0) {
     lines.push(
@@ -289,6 +325,12 @@ export function buildHudRawLines(
         .map((c) => `${c.label} ${renderProgressBar(c.value, c.max, 6)} ${c.value}/${c.max}`)
         .join("  ")}`,
     );
+  }
+
+  // Active Flags (only shown when non-empty)
+  const activeFlagNames = Object.entries(state.flags).filter(([, v]) => Boolean(v)).map(([k]) => k);
+  if (activeFlagNames.length > 0) {
+    lines.push(`│ 🚩 标记  ${activeFlagNames.slice(0, 5).join(" · ")}${activeFlagNames.length > 5 ? ` (+${activeFlagNames.length - 5})` : ""}`);
   }
 
   // Narrative Health alert (only shown when genuine repetition or stagnation is detected)

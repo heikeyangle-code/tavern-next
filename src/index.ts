@@ -50,6 +50,7 @@ import { evaluateNarrativeHealth } from "./engine/stagnation.js";
 import { estimateTokens } from "./context/token-budget.js";
 import {
   attachZone3ToMessages,
+  type DepthPromptItem,
   buildZone1FrozenPrefix,
   buildZone3TransientTail,
   buildZone3TransientTailWithStats,
@@ -62,8 +63,12 @@ import {
   runDeterministicTurnSettlement,
   runSidecarLightSettlement,
 } from "./engine/settlement.js";
+import { shouldTriggerDriftCatchup } from "./engine/drift-guard.js";
+import { evaluateMacros } from "./parser/macros.js";
+import { promptMatchesTrigger } from "./parser/preset.js";
 import { applyDisplayRegexRules, applyPromptRegexRules, stripDisplayResiduals } from "./parser/sanitizer.js";
 import { prewarmEmbeddingCache, rankWithAsyncQueryEmbedding } from "./memory/embedding.js";
+import { applyConsolidationPlan, runMemoryConsolidator } from "./memory/consolidator.js";
 import { RP_TOOL_NAMES, registerRpTools } from "./tools/rp-tools.js";
 import { clearRpHud, renderRpHud } from "./ui/hud.js";
 import { formatThoughtBlocks, registerRpMessageRenderers } from "./ui/renderers.js";
@@ -142,26 +147,81 @@ export const TOOL_ASSISTED_CORE_TOOLS = [
   "rp_recall",
   "rp_history_recall",
 ] as const;
+export const FULL_RP_TOOLS = [
+  "rp_roll_check",
+  "rp_state_patch",
+  "rp_fact_commit",
+  "rp_recall",
+  "rp_history_recall",
+  "rp_era_advance",
+  "rp_npc_deliberate",
+] as const;
+
+function hasRestrictedEpistemicFacts(state: SessionRpState): boolean {
+  for (const f of state.facts.values()) {
+    if (f.validUntilTurn !== null) continue;
+    if (Array.isArray(f.witnessIds) && f.witnessIds.length > 0 && !f.witnessIds.includes("*")) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
- * Unified Strongest-Default Tool Exposure (Zero Ghost Tools):
+ * Unified Zero-Ghost-Tool Exposure (v10):
  * - "off": 0 tools (pure chat)
- * - "sidecar-light": always keeps lean read + dice tools (rp_roll_check, rp_recall, rp_history_recall)
- *   so dice checks NEVER silently disappear on any card!
- * - "tool-assisted" (DEFAULT — strongest all-in-one mode): 5 core tools + contextual
- *   `rp_era_advance` (when stages/era active) & `rp_npc_deliberate` (when multi-NPC/living-world active).
+ * - "sidecar-light": lean read + dice tools (`rp_roll_check`, `rp_recall`, `rp_history_recall`)
+ * - "full-tools": ALL 7 RP tools exposed directly (for strong tool-calling models without `[[RP_DELTA]]`)
+ * - "tool-assisted" (DEFAULT): core read/dice tools + contextual `rp_era_advance` (stages/era),
+ *   contextual `rp_npc_deliberate` (multi-NPC, extra cast, restricted epistemic secrets, mystery/ensemble),
+ *   plus opt-in `rp_state_patch` & `rp_fact_commit` when `state.exposeWriteTools` is enabled.
  */
-export function getDesiredRpTools(state: SessionRpState, card: CompiledCard | null): string[] {
+export function getDesiredRpTools(
+  state: SessionRpState,
+  card: CompiledCard | null,
+  extraCastCount = 0,
+): string[] {
   if (state.settlementMode === "off") {
     return [];
   }
   if (state.settlementMode === "sidecar-light") {
-    return [...SIDECAR_READ_TOOLS];
+    const tools: string[] = [...SIDECAR_READ_TOOLS];
+    const modules = state.modules ?? card?.worldProfile?.modules;
+    if (modules?.stages || Boolean(state.era?.trim())) {
+      tools.push("rp_era_advance");
+    }
+    const needsEpistemicDeliberation =
+      state.presentNpcs.length >= 2 ||
+      extraCastCount > 0 ||
+      hasRestrictedEpistemicFacts(state) ||
+      state.archetype === "mystery" ||
+      state.archetype === "ensemble" ||
+      state.beliefs.length > 0;
+    if (needsEpistemicDeliberation) {
+      tools.push("rp_npc_deliberate");
+    }
+    return tools;
+  }
+  if (state.settlementMode === "full-tools") {
+    return [...FULL_RP_TOOLS];
   }
   const tools: string[] = [...TOOL_ASSISTED_CORE_TOOLS];
+  if (state.exposeWriteTools) {
+    tools.push("rp_state_patch", "rp_fact_commit");
+  }
   const modules = state.modules ?? card?.worldProfile?.modules;
   if (modules?.stages || Boolean(state.era?.trim())) {
     tools.push("rp_era_advance");
+  }
+  const needsEpistemicDeliberation =
+    state.presentNpcs.length >= 2 ||
+    extraCastCount > 0 ||
+    hasRestrictedEpistemicFacts(state) ||
+    state.archetype === "mystery" ||
+    state.archetype === "ensemble" ||
+    state.beliefs.length > 0;
+  if (needsEpistemicDeliberation) {
+    tools.push("rp_npc_deliberate");
   }
   return tools;
 }
@@ -179,7 +239,12 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
   let lastUserText = "";
   let lastAssistantText = "";
   let lastSidecarSettledTurn = -1;
+  let lastAutoConsolidatedTurn = 0;
   let activeSidecarAbort: AbortController | null = null;
+  let depthAnchorMap = new Map<string, string>();
+  let consecutiveMissedDeltaTurns = 0;
+  let hadWriteToolCallThisTurn = false;
+  let pendingDriftCatchupReason: string | null = null;
   let consecutiveLeakRecoveries = 0;
   let runtimeEpoch = 0;
   const sessionUnlockedTools = new Set<string>();
@@ -245,6 +310,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     lastUserText = "";
     lastAssistantText = "";
     lastSidecarSettledTurn = -1;
+    lastAutoConsolidatedTurn = 0;
     consecutiveLeakRecoveries = 0;
     turnHistoryRecallScope = createTurnRecallScope();
     historyRecallCooldowns = [];
@@ -257,6 +323,10 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     lastXRay = null;
     pendingLoreRuntime = null;
     pendingCompactionBookEntry = null;
+    depthAnchorMap = new Map<string, string>();
+    consecutiveMissedDeltaTurns = 0;
+    hadWriteToolCallThisTurn = false;
+    pendingDriftCatchupReason = null;
   }
 
   function commitTx(tx: RpTxEntry, cascadeDepth = 0): void {
@@ -274,7 +344,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
 
   function activateRpTools(): void {
     const current = pi.getActiveTools();
-    const desired = getDesiredRpTools(state, activeCard);
+    const desired = getDesiredRpTools(state, activeCard, extraCastCards.length);
     if (state.settlementMode === "tool-assisted") {
       for (const t of desired) {
         if (t === "rp_era_advance" || t === "rp_npc_deliberate") {
@@ -429,6 +499,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       if (toPrewarm.length > 0) prewarmEmbeddingCache(prewarmCfg, toPrewarm);
     }
     ctx.ui.setTitle?.(`◆ ${activeCard.identity.name} · Pi RP`);
+    pi.setSessionName?.(`◆ ${activeCard.identity.name} · RP`);
     rpTitleSet = true;
     renderRpHud(ctx, state, activeCard, lastXRay);
   }
@@ -527,6 +598,10 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     type: "string",
     description: "Bind a compiled character card slug immediately in this session",
   });
+  pi.registerFlag?.("rp-preset", {
+    type: "string",
+    description: "Apply a compiled SillyTavern preset ID in this RP session",
+  });
 
   // Register 14 zero-duplication, mobile-first shortcuts
   registerRpShortcuts(pi, {
@@ -571,8 +646,12 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
           out = stripDisplayResiduals(out);
         }
         out = formatThoughtBlocks(out);
-        if (activeCard.displayRegexRules.length > 0) {
-          out = applyDisplayRegexRules(out, activeCard.displayRegexRules, {
+        const combinedDisplayRules = [
+          ...activeCard.displayRegexRules,
+          ...(activePreset?.displayRegexRules ?? []),
+        ];
+        if (combinedDisplayRules.length > 0) {
+          out = applyDisplayRegexRules(out, combinedDisplayRules, {
             charName: activeCard.identity.nickname || activeCard.identity.name,
             userName: state.currentPersona.name,
           });
@@ -596,10 +675,13 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         const resolved = resolveCardBySlug(ctx.cwd, flagSlug.trim());
         if (resolved) {
           const startEpoch = runtimeEpoch;
+          const flagPresetRaw = pi.getFlag("rp-preset");
+          const flagPresetId = typeof flagPresetRaw === "string" && flagPresetRaw.trim() ? flagPresetRaw.trim() : undefined;
           await bindCardToCurrentSession(runtime, ctx, {
             card: resolved.card,
             source: resolved.source,
             baseDir: resolved.baseDir,
+            presetId: flagPresetId,
           });
           if (runtimeEpoch === startEpoch) rpTitleSet = true;
         }
@@ -607,13 +689,38 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     }
   });
 
+  // Pi SDK pre-switch / pre-fork hygiene: abort in-flight sidecar immediately before branch changes
+  pi.on("session_before_switch", () => {
+    runtimeEpoch++;
+    activeSidecarAbort?.abort();
+    activeSidecarAbort = null;
+  });
+
+  pi.on("session_before_fork", () => {
+    runtimeEpoch++;
+    activeSidecarAbort?.abort();
+    activeSidecarAbort = null;
+  });
+
   // Compatibility hook for Pi builds that emit `session_switch` separately from `session_start`
   pi.on("session_switch", (_event, ctx) => {
     reloadRuntime(ctx);
   });
 
+  pi.on("session_before_tree", () => {
+    runtimeEpoch++;
+    activeSidecarAbort?.abort();
+    activeSidecarAbort = null;
+  });
+
   pi.on("session_tree", (_event, ctx) => {
     reloadRuntime(ctx);
+  });
+
+  pi.on("model_select", (_event, ctx) => {
+    if (!state.active || !activeCard) return;
+    pendingCacheInvalidation = "tools_changed";
+    refreshHud(ctx);
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
@@ -843,6 +950,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       extraCastCards,
       state,
       preset: activePreset,
+      excludeDepthInjected: state.trueDepthInjection !== false && Boolean(activePreset?.zone3Prompts.some((p) => p.isDepthInjection && p.depth > 0)),
       allLoreEntries,
       recalledLore: recall.selected,
       recalledCardPassages: cardKbRecall.passages,
@@ -856,7 +964,10 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     };
     const { text: zone3, stats: zone3Stats } = buildZone3TransientTailWithStats(zone3TailOpts);
 
-    const userPromptRules = activeCard.promptRegexRules ?? [];
+    const userPromptRules = [
+      ...(activeCard.promptRegexRules ?? []),
+      ...(activePreset?.promptRegexRules ?? []),
+    ];
     const promptMacroCtx = {
       charName: activeCard.identity.nickname || activeCard.identity.name,
       userName: state.currentPersona.name,
@@ -890,11 +1001,32 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       }
       return m;
     });
+    const depthPrompts: DepthPromptItem[] =
+      state.trueDepthInjection !== false && activePreset
+        ? activePreset.zone3Prompts
+            .filter((p) => p.isDepthInjection && p.depth > 0 && promptMatchesTrigger(p, "normal"))
+            .map((p) => ({
+              id: `${activePreset!.id}:${p.identifier}`,
+              depth: p.depth,
+              role: p.role,
+              content: evaluateMacros(p.content, promptMacroCtx).trim(),
+            }))
+            .filter((p) => p.content.length > 0)
+        : [];
+    const prefillText = activePreset?.postProcessing?.assistantPrefill
+      ? evaluateMacros(activePreset.postProcessing.assistantPrefill, promptMacroCtx).trim()
+      : undefined;
     const outMessages = attachZone3ToMessages(
       cleanedMessages,
       zone3,
       state.hiddenEntryIds,
       state.hiddenFingerprints,
+      {
+        depthPrompts,
+        anchorMap: depthAnchorMap,
+        squashSystemMessages: activePreset?.postProcessing?.squashPrompts === true,
+        assistantPrefill: prefillText,
+      },
     );
 
     // True 3-Layer KV-Cache Prefix Continuity Check (Tools + Zone 1 + Zone 2 prefix messages[0..n-2])
@@ -1025,6 +1157,14 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         existingCfg.maxOutputTokens = safeMaxTokens(s.maxTokens, Math.max(4096, budget + 2048));
         cfgMutated = true;
       }
+      if (Array.isArray(s.stopStrings) && s.stopStrings.length > 0) {
+        existingCfg.stopSequences = s.stopStrings.slice(0, 5);
+        cfgMutated = true;
+      }
+      if (typeof s.seed === "number" && Number.isFinite(s.seed) && s.seed >= 0) {
+        existingCfg.seed = Math.trunc(s.seed);
+        cfgMutated = true;
+      }
       if (cfgMutated) {
         next.generationConfig = existingCfg;
         mutated = true;
@@ -1052,6 +1192,10 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
         const budget = typeof thinkingObj?.budget_tokens === "number" && thinkingObj.budget_tokens > 0 ? thinkingObj.budget_tokens : 0;
         next.max_tokens = safeMaxTokens(s.maxTokens, Math.max(4096, budget + 2048));
+        mutated = true;
+      }
+      if (Array.isArray(s.stopStrings) && s.stopStrings.length > 0) {
+        next.stop_sequences = s.stopStrings.slice(0, 4);
         mutated = true;
       }
       return mutated ? next : undefined;
@@ -1093,14 +1237,36 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         next.presence_penalty = s.presencePenalty;
         mutated = true;
       }
+      if (typeof s.minP === "number" && Number.isFinite(s.minP) && s.minP > 0 && s.minP < 1 && provider !== "openai") {
+        next.min_p = s.minP;
+        mutated = true;
+      }
+      if (typeof s.repetitionPenalty === "number" && Number.isFinite(s.repetitionPenalty) && s.repetitionPenalty > 0 && provider !== "openai") {
+        next.repetition_penalty = s.repetitionPenalty;
+        mutated = true;
+      }
+      if (typeof s.seed === "number" && Number.isFinite(s.seed) && s.seed >= 0) {
+        next.seed = Math.trunc(s.seed);
+        mutated = true;
+      }
+      if (Array.isArray(s.stopStrings) && s.stopStrings.length > 0) {
+        next.stop = s.stopStrings.slice(0, 4);
+        mutated = true;
+      }
       if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
         next.max_tokens = safeMaxTokens(s.maxTokens);
         mutated = true;
       }
-    } else if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
-      next.max_completion_tokens = safeMaxTokens(s.maxTokens);
-      delete next.max_tokens;
-      mutated = true;
+    } else {
+      if (typeof s.maxTokens === "number" && Number.isFinite(s.maxTokens) && s.maxTokens > 0) {
+        next.max_completion_tokens = safeMaxTokens(s.maxTokens);
+        delete next.max_tokens;
+        mutated = true;
+      }
+      if (s.reasoningEffort && !next.reasoning_effort && /^(?:low|medium|high)$/.test(s.reasoningEffort)) {
+        next.reasoning_effort = s.reasoningEffort;
+        mutated = true;
+      }
     }
     return mutated ? next : undefined;
   });
@@ -1286,7 +1452,9 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
           rawBlock = extracted.rawBlock;
         }
       }
+      let hadInlineDelta = false;
       if (rawBlock) {
+        hadInlineDelta = true;
         const turnRegistry = buildEntityRegistry({ card: activeCard, extraCastCards, state });
         const worldContextText = `${activeCard.frozen.description.slice(0, 4000)}\n${activeCard.frozen.scenario.slice(0, 1000)}`;
         const parsedDelta = parseAndValidateInlineDelta(rawBlock, state, turnRegistry, worldContextText);
@@ -1294,7 +1462,24 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
           commitTx(dtx);
         }
       }
+      if (hadInlineDelta || hadWriteToolCallThisTurn) {
+        consecutiveMissedDeltaTurns = 0;
+        pendingDriftCatchupReason = null;
+      } else {
+        consecutiveMissedDeltaTurns += 1;
+        const driftDecision = shouldTriggerDriftCatchup({
+          state,
+          isOocTurn: thisTurnOoc,
+          hadInlineDelta,
+          hadWriteToolCall: hadWriteToolCallThisTurn,
+          consecutiveMissedTurns: consecutiveMissedDeltaTurns,
+          prose: lastAssistantText,
+          userText: lastUserText,
+        });
+        pendingDriftCatchupReason = driftDecision.shouldCatchup ? driftDecision.reason : null;
+      }
     }
+    hadWriteToolCallThisTurn = false;
 
     runDeterministicTurnSettlement({
       pi,
@@ -1327,7 +1512,8 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
 
   // Optional zero-TTFT sidecar extractor (per-turn idempotency + strict OOC/turn-0 isolation!)
   const triggerSidecarOnce = async (ctx: PiExtensionContext) => {
-    if (!state.active || state.settlementMode !== "sidecar-light") return;
+    const isDriftCatchup = state.settlementMode === "tool-assisted" && Boolean(pendingDriftCatchupReason);
+    if (!state.active || (state.settlementMode !== "sidecar-light" && !isDriftCatchup)) return;
     if (lastTurnWasOoc || state.turn <= 0) return;
     if (lastSidecarSettledTurn === state.turn) return;
     const settledTurn = state.turn;
@@ -1348,12 +1534,17 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         isStale: () => runtimeEpoch !== startEpoch || sidecarAbort.signal.aborted,
         lastUserText,
         lastAssistantText,
+        allowDriftCatchup: isDriftCatchup,
       };
       const committed = await runSidecarLightSettlement(sidecarOpts);
       if (runtimeEpoch !== startEpoch || sidecarAbort.signal.aborted) return;
       const sidecarStatus = (state as SessionRpState & { lastSidecarStatus?: unknown }).lastSidecarStatus;
       if (lastXRay && sidecarStatus !== undefined) {
         (lastXRay as ContextXRaySnapshot & { lastSidecarStatus?: unknown }).lastSidecarStatus = sidecarStatus;
+      }
+      if (isDriftCatchup) {
+        pendingDriftCatchupReason = null;
+        if (committed > 0) consecutiveMissedDeltaTurns = 0;
       }
       if (committed > 0 || sidecarStatus !== undefined) {
         renderRpHud(ctx, state, activeCard, lastXRay);
@@ -1367,9 +1558,47 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     }
   };
 
+  // Automatic zero-TTFT background memory consolidation (same-model isolated session, every 12 turns when memory grows)
+  const maybeAutoConsolidateMemory = async (ctx: PiExtensionContext) => {
+    if (!state.active || state.settlementMode === "off" || lastTurnWasOoc) return;
+    if (state.turn < 12 || state.turn - lastAutoConsolidatedTurn < 12) return;
+    let activeFacts = 0;
+    for (const f of state.facts.values()) {
+      if (f.validUntilTurn === null) activeFacts++;
+    }
+    let openHooks = 0;
+    for (const h of state.foresights.values()) {
+      if (h.status === "open") openHooks++;
+    }
+    if (activeFacts < 12 && openHooks < 5) return;
+    const startEpoch = runtimeEpoch;
+    const startLeafId = ctx.sessionManager?.getLeafId?.() ?? null;
+    lastAutoConsolidatedTurn = state.turn;
+    try {
+      const plan = await runMemoryConsolidator(ctx, state, state.sidecarModel, pi);
+      if (runtimeEpoch !== startEpoch) return;
+      const endLeafId = ctx.sessionManager?.getLeafId?.() ?? null;
+      if (startLeafId && endLeafId && startLeafId !== endLeafId) return;
+      if (plan.supersededFacts.length > 0 || plan.paidOffHooks.length > 0) {
+        applyConsolidationPlan(plan, state, commitTx);
+      }
+    } catch {
+      // Non-fatal background maintenance; never interrupts narrative flow
+    }
+  };
+
   pi.on("agent_settled", async (event, ctx) => {
     if (event?.aborted) return;
     await triggerSidecarOnce(ctx);
+    await maybeAutoConsolidateMemory(ctx);
+  });
+
+  pi.on("tool_execution_end", (event) => {
+    if (!state.active) return;
+    const toolName = typeof event?.toolName === "string" ? event.toolName : "";
+    if (!event?.isError && (toolName === "rp_state_patch" || toolName === "rp_fact_commit" || toolName === "rp_era_advance")) {
+      hadWriteToolCallThisTurn = true;
+    }
   });
 
   pi.on("agent_end", async (_event, ctx) => {

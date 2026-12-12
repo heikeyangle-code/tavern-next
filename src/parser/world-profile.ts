@@ -69,12 +69,12 @@ export function extractPlainTextStats(text: string): SalvagedVariable[] {
   }
 
   const singleStatRe =
-    /(?:^|[\n|｜·•\s【\[])(好感度?|信任度?|亲密度?|理智值?|SAN|压力值?|HP|MP|生命值?|体力值?|魔力值?|金币|金钱|银币|铜币|声望|警觉度?|Affection|Trust|Sanity|Stress|Stamina|Gold|Credits|Reputation|Karma)\s*[:：=]\s*(-?\d+(?:\.\d+)?)(?!\s*\/)/gi;
+    /(?:^|[\n|｜·•\s【\[])(好感度?|信任度?|亲密度?|默契度?|心情|理智值?|SAN|压力值?|疲劳度?|精力|HP|MP|生命值?|体力值?|魔力值?|能量|护盾|金币|金钱|银币|铜币|资金|信用点|声望|警觉度?|怀疑度?|暴露度?|Affection|Trust|Mood|Sanity|Stress|Stamina|Energy|Shield|Gold|Funds|Credits|Reputation|Influence|Suspicion|Morale|Karma)\s*[:：=]\s*(-?\d+(?:\.\d+)?)(?!\s*\/)/gi;
   while ((m = singleStatRe.exec(text)) !== null) {
     const key = m[1]!.trim();
     const val = Number(m[2]);
     if (!key || !Number.isFinite(val) || results.has(key)) continue;
-    const isCurrency = /^(?:金币|金钱|银币|铜币|gold|credits)$/i.test(key);
+    const isCurrency = /^(?:金币|金钱|银币|铜币|资金|信用点|gold|funds|credits)$/i.test(key);
     const isBipolar = val < 0 || BIPOLAR_STAT_RE.test(key);
     results.set(key, {
       key,

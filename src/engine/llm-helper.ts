@@ -8,7 +8,7 @@
  *  - Prefers `ctx.modelRegistry.streamSimple(model, context, options).result()` and cleanly falls back to `.complete()`.
  */
 
-import type { PiContentBlock, PiExtensionContext, PiModelDescriptor } from "../types.js";
+import type { PiContentBlock, PiExtensionAPI, PiExtensionContext, PiModelDescriptor, PiUsageRecord } from "../types.js";
 
 export interface RegistryLlmRequest {
   systemPrompt?: string;
@@ -198,13 +198,41 @@ export function canCompleteWithRegistry(ctx: PiExtensionContext, explicitModel?:
   return typeof reg.streamSimple === "function" || typeof reg.complete === "function";
 }
 
-export async function completeWithRegistry(
+export interface RegistryLlmResult {
+  text: string;
+  usage?: PiUsageRecord;
+}
+
+function extractUsageFromResponse(resp: unknown, model: unknown): PiUsageRecord | undefined {
+  if (!resp || typeof resp !== "object") return undefined;
+  const rawUsage = (resp as { usage?: unknown }).usage;
+  if (!rawUsage || typeof rawUsage !== "object") return undefined;
+  const rec = { ...(rawUsage as PiUsageRecord) };
+  if (model && typeof model === "object") {
+    const desc = model as PiModelDescriptor;
+    if (!rec.model && typeof desc.id === "string") rec.model = desc.id;
+    if (!rec.provider && typeof desc.provider === "string") rec.provider = desc.provider;
+  }
+  return rec;
+}
+
+/** Report out-of-band LLM usage (sidecar / background calls) via Pi SDK's `pi.appendUsage()`. */
+export function reportOutOfBandUsage(pi: PiExtensionAPI | undefined, usage: PiUsageRecord | undefined): void {
+  if (!pi || typeof pi.appendUsage !== "function" || !usage) return;
+  try {
+    pi.appendUsage(usage);
+  } catch {
+    // Non-fatal: older host builds may reject extended usage fields
+  }
+}
+
+export async function completeWithRegistryDetailed(
   ctx: PiExtensionContext,
   model: unknown,
   req: RegistryLlmRequest,
-): Promise<string> {
+): Promise<RegistryLlmResult> {
   const reg = ctx.modelRegistry;
-  if (!reg || !model) return "";
+  if (!reg || !model) return { text: "" };
 
   const context = {
     systemPrompt: req.systemPrompt,
@@ -252,13 +280,15 @@ export async function completeWithRegistry(
       : baseSignal ?? timeoutSignal;
   if (combinedSignal) options.signal = combinedSignal;
 
-  const attemptCall = async (): Promise<string> => {
+  const attemptCall = async (): Promise<RegistryLlmResult> => {
     let out = "";
+    let usage: PiUsageRecord | undefined;
     if (typeof reg.streamSimple === "function") {
       try {
         const stream = reg.streamSimple(model, context, options);
         const finalMsg = await stream.result();
         out = extractTextFromResponse(finalMsg);
+        usage = extractUsageFromResponse(finalMsg, model);
       } catch (err) {
         if (combinedSignal?.aborted || typeof reg.complete !== "function") throw err;
       }
@@ -266,20 +296,33 @@ export async function completeWithRegistry(
     if (!out && typeof reg.complete === "function") {
       const resp = await reg.complete(model, context, options);
       out = extractTextFromResponse(resp);
+      usage = extractUsageFromResponse(resp, model) ?? usage;
     }
-    return out;
+    return { text: out, usage };
   };
 
-  let raw = "";
+  let res: RegistryLlmResult = { text: "" };
   try {
-    raw = await attemptCall();
+    res = await attemptCall();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const isTransient = !combinedSignal?.aborted && /(?:429|500|502|503|504|rate.?limit|overloaded|econnreset|etimedout)/i.test(msg);
     if (!isTransient) throw err;
     await new Promise((r) => setTimeout(r, 600));
-    raw = await attemptCall();
+    res = await attemptCall();
   }
 
-  return req.stripThinking === false ? raw : stripThinkingBlocks(raw);
+  return {
+    text: req.stripThinking === false ? res.text : stripThinkingBlocks(res.text),
+    usage: res.usage,
+  };
+}
+
+export async function completeWithRegistry(
+  ctx: PiExtensionContext,
+  model: unknown,
+  req: RegistryLlmRequest,
+): Promise<string> {
+  const res = await completeWithRegistryDetailed(ctx, model, req);
+  return res.text;
 }

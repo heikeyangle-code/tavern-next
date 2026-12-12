@@ -430,7 +430,7 @@ test("audit-8: Pi v1.7.0 session_shutdown & session_compact lifecycle hooks", as
 test("audit-9: v5 Prose-First default, Anti-Godmoding/Anti-Sycophancy/Spotlight & Runtime SlopTracker", async () => {
   const { detectRuntimeSlop } = await import("../src/engine/stagnation.js");
   const state = createInitialRpState();
-  assert.equal(state.settlementMode, "tool-assisted", "Default settlementMode for single-model users must be tool-assisted (0 extra calls)");
+  assert.equal(state.settlementMode, "sidecar-light", "Default settlementMode is same-model isolated dual-pass sidecar-light");
   assert.equal(state.antiGodmoding, true, "Anti-Godmoding must default to enabled");
 
   state.active = true;
@@ -473,7 +473,7 @@ test("audit-10: Cascade Engine (clock->flag->storylet->chained storylet), timed 
   state.presentNpcs = ["艾琳", "凯尔"];
   const expandedTools = getDesiredRpTools(state, null);
   assert.ok(expandedTools.includes("rp_era_advance"));
-  assert.ok(!expandedTools.includes("rp_npc_deliberate"), "rp_npc_deliberate is kept out of default prose tool loop");
+  assert.ok(expandedTools.includes("rp_npc_deliberate"), "v10: rp_npc_deliberate is exposed when 2+ NPCs or secrets are active");
 
   // 3. Clock fill -> Flag -> Storylet auto-unlock -> Chained Storylet unlock
   applyRpTx(state, {

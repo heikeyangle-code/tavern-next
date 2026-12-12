@@ -2437,7 +2437,7 @@ async function openRpgToolsSection(rt: DashboardRuntime, ctx: PiExtensionContext
   while (true) {
     const s = rt.getState();
     const hudZh = s.hudMode === "off" ? "关" : s.hudMode === "full" ? "完整" : "精简";
-    const settleZh = s.settlementMode === "sidecar-light" ? "后台小模型" : s.settlementMode === "off" ? "纯文学关闭" : "主模型随行";
+    const settleZh = s.settlementMode === "sidecar-light" ? "自动双通行（推荐）" : s.settlementMode === "full-tools" ? "全工具直控" : s.settlementMode === "off" ? "纯文学关闭" : "单通行随行";
 
     const undoableCount = s.auditLog.filter((r) => Boolean(r.undoTx)).length;
     const pick = await ctx.ui.select("⚙ 会话、存档与系统", [
@@ -2448,7 +2448,7 @@ async function openRpgToolsSection(rt: DashboardRuntime, ctx: PiExtensionContext
       `🖥 状态栏显示（${hudZh}）`,
       `🎛 酒馆预设（${s.presetId ?? "未启用"}）`,
       `⚙️ 记账模式（${settleZh}）`,
-      `🤖 后台小模型（${s.sidecarModel || "未配置"}）`,
+      `🤖 后台复用模型（${s.sidecarModel || "自动跟随当前模型"}）`,
       `🛡 原味直通（${s.rawPassthrough ? "● 开" : "○ 关"}）`,
       `📏 世界书字数预算（${s.loreTokenBudget}t）`,
       `🎛 应用预设采样（${s.applyPresetSampling ? "● 开" : "○ 关"}）`,
@@ -2532,7 +2532,7 @@ async function openOverviewAndAudit(rt: DashboardRuntime, ctx: PiExtensionContex
     : "";
   const lines = [
     `◆ 卡型规格    ${card ? card.specOrigin.toUpperCase() : "RP"} · ${s.archetype}  │  节奏:${PACING_ZH[s.pacingMode]} · 结算:${s.settlementMode} · HUD:${s.hudMode}`,
-    `◆ 后台模型    ${s.sidecarModel || "跟随主对话模型"}  │  动态预算: ${s.loreTokenBudget}t  │  张力: ${s.sceneTension ?? 3}/10`,
+    `◆ 双通行引擎  ${s.sidecarModel || "自动复用当前模型"}  │  动态预算: ${s.loreTokenBudget}t  │  张力: ${s.sceneTension ?? 3}/10`,
     `◆ 玩家马甲    ${s.currentPersona.name}${activeDisguise}${personaExtras ? `（${personaExtras}）` : ""}  │  同场共演: ${s.activeCharacters.length} 卡`,
     `◆ 场景进度    ${[s.era, s.worldTimeLabel, s.location, `T${s.turn}`].filter(Boolean).join(" · ")}`,
     `◆ 记忆账本    世界书 ${allLore.length}${kiSummary} · 记忆书 ${s.memoryBooks.size} 章 · 事实 ${activeFacts} · 信念 ${s.beliefs.length} · 伏笔 ${openHooks} · 隐藏 ${s.hiddenEntryIds.size} 楼`,

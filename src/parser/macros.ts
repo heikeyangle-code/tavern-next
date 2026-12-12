@@ -1,5 +1,5 @@
 /**
- * Official SillyTavern & CCV3 Macro evaluator & variable extractor.
+ * Official SillyTavern & CCV3 Macro evaluator & variable extractor (v10 Stateful + Conditionals).
  *
  * Full parity with SillyTavern `macros.js`:
  *  - {{char}} / <BOT>, {{user}} / <USER>, {{persona}}, {{group}}, {{charIfNotGroup}}
@@ -9,8 +9,10 @@
  *  - {{roll:XdY+Z}} / {{roll::XdY}} / {{roll:d20}}
  *  - {{time}} / {{date}} / {{isotime}} / {{isodate}} / {{weekday}} / {{idle_duration}}
  *  - {{lastUserMessage}} / {{lastCharMessage}} / {{outlet::name}}
- *  - {{getvar::k}} / {{getglobalvar::k}} (resolved from L1 state)
- *  - {{setvar::...}} / {{addvar::...}} / {{incvar::...}} / {{decvar::...}} (stripped so template syntax never leaks)
+ *  - {{getvar::k}} / {{getglobalvar::k}} (resolved from L1 state + live session vars)
+ *  - {{setvar::k::v}} / {{addvar::k::n}} / {{incvar::k}} / {{decvar::k}} / {{flushvar::k}}
+ *    (v10: actually executed in order on a working var map while stripping raw syntax!)
+ *  - {{if cond}}...{{else}}...{{/if}} conditional blocks (==, !=, >=, <=, >, <, truthy checks)
  */
 
 import * as crypto from "node:crypto";
@@ -21,6 +23,8 @@ export interface MacroContext {
   personaDescription?: string;
   groupMembers?: string[];
   vars?: Record<string, number | string | boolean>;
+  /** When true, mutations from setvar/addvar/incvar/decvar/flushvar are written back to `ctx.vars`. */
+  mutateVars?: boolean;
   outlets?: Record<string, string>;
   worldTime?: string;
   worldDate?: string;
@@ -28,6 +32,13 @@ export interface MacroContext {
   lastUserMessage?: string;
   lastCharMessage?: string;
   deterministicSeed?: number;
+}
+
+export interface StatefulMacroResult {
+  text: string;
+  vars: Record<string, number | string | boolean>;
+  mutatedVars: Record<string, number | string | boolean>;
+  flushedVars: string[];
 }
 
 function fnv1aHash(str: string): number {
@@ -101,17 +112,71 @@ function splitMacroOptions(body: string, isDoubleColon: boolean): string[] {
     .map((s) => s.replace(/\\,/g, ",").trim());
 }
 
-/** Evaluate SillyTavern & CCV3 macros cleanly without ever leaking template syntax. */
-export function evaluateMacros(text: string, ctx: MacroContext): string {
-  if (!text) return text;
-  let out = text;
+function resolveConditionOperand(token: string, vars: Record<string, number | string | boolean>): number | string | boolean {
+  const trimmed = token.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1);
+  }
+  if (Object.prototype.hasOwnProperty.call(vars, trimmed)) {
+    return vars[trimmed]!;
+  }
+  return parseScalar(trimmed);
+}
 
+function evaluateIfCondition(rawCond: string, vars: Record<string, number | string | boolean>): boolean {
+  const cond = rawCond.trim();
+  if (!cond) return false;
+  const cmpMatch = /^(.+?)\s*(==|!=|>=|<=|>|<)\s*(.+)$/.exec(cond);
+  if (cmpMatch) {
+    const left = resolveConditionOperand(cmpMatch[1]!, vars);
+    const op = cmpMatch[2]!;
+    const right = resolveConditionOperand(cmpMatch[3]!, vars);
+    const lNum = typeof left === "number" ? left : Number(left);
+    const rNum = typeof right === "number" ? right : Number(right);
+    const bothNum = Number.isFinite(lNum) && Number.isFinite(rNum) && String(left).trim() !== "" && String(right).trim() !== "";
+    switch (op) {
+      case "==":
+        return bothNum ? lNum === rNum : String(left) === String(right);
+      case "!=":
+        return bothNum ? lNum !== rNum : String(left) !== String(right);
+      case ">=":
+        return bothNum ? lNum >= rNum : String(left) >= String(right);
+      case "<=":
+        return bothNum ? lNum <= rNum : String(left) <= String(right);
+      case ">":
+        return bothNum ? lNum > rNum : String(left) > String(right);
+      case "<":
+        return bothNum ? lNum < rNum : String(left) < String(right);
+    }
+  }
+  const negated = cond.startsWith("!");
+  const val = resolveConditionOperand(negated ? cond.slice(1) : cond, vars);
+  const truthy = Boolean(val) && val !== "0" && val !== "false" && val !== "";
+  return negated ? !truthy : truthy;
+}
+
+/**
+ * Stateful SillyTavern & CCV3 macro evaluator.
+ * Executes `setvar`/`addvar`/`incvar`/`decvar`/`flushvar` in document order on a working var map,
+ * evaluates `{{if ...}}...{{else}}...{{/if}}` conditionals, and returns both rendered text and
+ * mutated/flushed variable records so callers can optionally persist them to L1 state.
+ */
+export function evaluateMacrosStateful(text: string, ctx: MacroContext): StatefulMacroResult {
+  const workingVars: Record<string, number | string | boolean> = { ...(ctx.vars ?? {}) };
+  const mutatedVars: Record<string, number | string | boolean> = {};
+  const flushedVars: string[] = [];
+
+  if (!text) {
+    return { text, vars: workingVars, mutatedVars, flushedVars };
+  }
+
+  let out = text;
   const groupList = ctx.groupMembers && ctx.groupMembers.length > 1 ? ctx.groupMembers.join(", ") : ctx.charName;
   let choiceCounter = 0;
   let rollCounter = 0;
 
-  // 2-pass inner-to-outer resolution for simple nested macros (e.g. {{pick::{{getvar::mood}}::calm}})
-  for (let pass = 0; pass < 2; pass++) {
+  // 3-pass inner-to-outer resolution for nested macros & conditionals
+  for (let pass = 0; pass < 3; pass++) {
     const before = out;
 
     // 1. Strip macro comments {{// ...}}
@@ -165,17 +230,79 @@ export function evaluateMacros(text: string, ctx: MacroContext): string {
       return String(evalRollMacro(expr, seed));
     });
 
-    // 9. {{getvar::key}} / {{getglobalvar::key}}
-    out = out.replace(/\{\{(?:getvar|getglobalvar)::([^{}]+)\}\}/gi, (_m, rawKey: string) => {
-      const key = rawKey.trim();
-      const val = ctx.vars?.[key];
-      return val !== undefined ? String(val) : "";
-    });
-
-    // 10. Strip mutating variable macros so raw template syntax never leaks to LLM
+    // 9. Sequential variable operations: setvar/addvar/incvar/decvar/flushvar + getvar in document order!
     out = out.replace(
-      /\{\{(?:setvar|setglobalvar|addvar|addglobalvar|incvar|incglobalvar|decvar|decglobalvar|flushvar|flushglobalvar)::[^{}]*\}\}/gi,
-      () => "",
+      /\{\{(setvar|setglobalvar|addvar|addglobalvar|incvar|incglobalvar|decvar|decglobalvar|flushvar|flushglobalvar|getvar|getglobalvar)::([^{}]*)\}\}/gi,
+      (_m, rawOp: string, rawBody: string) => {
+        const op = rawOp.toLowerCase();
+        if (op === "getvar" || op === "getglobalvar") {
+          const key = rawBody.trim();
+          const val = workingVars[key];
+          return val !== undefined ? String(val) : "";
+        }
+        if (op === "setvar" || op === "setglobalvar") {
+          const sepIdx = rawBody.indexOf("::");
+          if (sepIdx > 0) {
+            const key = rawBody.slice(0, sepIdx).trim();
+            const val = parseScalar(rawBody.slice(sepIdx + 2).trim());
+            if (key) {
+              workingVars[key] = val;
+              mutatedVars[key] = val;
+            }
+          }
+          return "";
+        }
+        if (op === "addvar" || op === "addglobalvar") {
+          const sepIdx = rawBody.indexOf("::");
+          if (sepIdx > 0) {
+            const key = rawBody.slice(0, sepIdx).trim();
+            const deltaRaw = rawBody.slice(sepIdx + 2).trim();
+            const deltaNum = Number(deltaRaw);
+            if (key) {
+              const prev = workingVars[key];
+              if (Number.isFinite(deltaNum) && (prev === undefined || typeof prev === "number" || /^-?\d+(?:\.\d+)?$/.test(String(prev)))) {
+                const next = (prev === undefined ? 0 : Number(prev)) + deltaNum;
+                workingVars[key] = next;
+                mutatedVars[key] = next;
+              } else {
+                const next = `${prev ?? ""}${deltaRaw}`;
+                workingVars[key] = next;
+                mutatedVars[key] = next;
+              }
+            }
+          }
+          return "";
+        }
+        if (op === "incvar" || op === "incglobalvar" || op === "decvar" || op === "decglobalvar") {
+          const key = rawBody.trim();
+          if (key) {
+            const delta = op.startsWith("inc") ? 1 : -1;
+            const prev = Number(workingVars[key] ?? 0);
+            const next = (Number.isFinite(prev) ? prev : 0) + delta;
+            workingVars[key] = next;
+            mutatedVars[key] = next;
+          }
+          return "";
+        }
+        if (op === "flushvar" || op === "flushglobalvar") {
+          const key = rawBody.trim();
+          if (key) {
+            delete workingVars[key];
+            delete mutatedVars[key];
+            if (!flushedVars.includes(key)) flushedVars.push(key);
+          }
+          return "";
+        }
+        return "";
+      },
+    );
+
+    // 10. Conditional blocks: {{if cond}}...{{else}}...{{/if}} (innermost first)
+    out = out.replace(
+      /\{\{if\s+([^{}]+)\}\}((?:(?!\{\{if\b)[\s\S])*?)(?:\{\{else\}\}((?:(?!\{\{if\b)[\s\S])*?))?\{\{\/if\}\}/gi,
+      (_m, cond: string, truthyBranch: string, falsyBranch?: string) => {
+        return evaluateIfCondition(cond, workingVars) ? truthyBranch : (falsyBranch ?? "");
+      },
     );
 
     // 11. {{trim}} — removes surrounding whitespace/newlines around the token (official ST behavior)
@@ -184,5 +311,15 @@ export function evaluateMacros(text: string, ctx: MacroContext): string {
     if (out === before || !out.includes("{{")) break;
   }
 
-  return out;
+  if (ctx.mutateVars && ctx.vars) {
+    for (const key of flushedVars) delete ctx.vars[key];
+    for (const [k, v] of Object.entries(mutatedVars)) ctx.vars[k] = v;
+  }
+
+  return { text: out, vars: workingVars, mutatedVars, flushedVars };
+}
+
+/** Evaluate SillyTavern & CCV3 macros cleanly without ever leaking template syntax. */
+export function evaluateMacros(text: string, ctx: MacroContext): string {
+  return evaluateMacrosStateful(text, ctx).text;
 }

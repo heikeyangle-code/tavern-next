@@ -151,7 +151,7 @@ export function createInitialRpState(): SessionRpState {
     presetId: null,
     rawPassthrough: false,
     hudMode: "minimal",
-    settlementMode: "tool-assisted",
+    settlementMode: "sidecar-light",
     pacingMode: "balanced",
     responseLength: "standard",
     narrativePov: "auto",
@@ -159,7 +159,7 @@ export function createInitialRpState(): SessionRpState {
     loreTokenBudget: 4000,
     sidecarModel: undefined,
     innerMonologue: false,
-    applyPresetSampling: false,
+    applyPresetSampling: true,
     initialPersona: null,
     currentPersona: { ...DEFAULT_PERSONA },
     personaChangedMidSession: false,
@@ -292,6 +292,8 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
       if (tx.innerMonologue !== undefined) state.innerMonologue = tx.innerMonologue;
       if (tx.applyPresetSampling !== undefined) state.applyPresetSampling = tx.applyPresetSampling;
       if (tx.cyoaChoices !== undefined) state.cyoaChoices = tx.cyoaChoices;
+      if (tx.exposeWriteTools !== undefined) state.exposeWriteTools = tx.exposeWriteTools;
+      if (tx.trueDepthInjection !== undefined) state.trueDepthInjection = tx.trueDepthInjection;
       break;
 
     case "persona_set":

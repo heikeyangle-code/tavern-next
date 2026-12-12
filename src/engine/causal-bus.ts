@@ -170,8 +170,8 @@ export function evaluateCausalCascades(args: {
         kind: "storylet_upsert",
         storylet: {
           id: storyletId,
-          title: `势力通缉：${tx.faction.name}施压`,
-          triggerPrompt: `${tx.faction.name}的警觉/热力已达 ${tx.faction.heat}/6（当前立场：${tx.faction.stance}），其暗哨、执法者或外围眼线开始主动介入主角所在区域。`,
+          title: `${tx.faction.name} 高度警觉·主动介入`,
+          triggerPrompt: `${tx.faction.name} 的警觉/关注度已达 ${tx.faction.heat}/6（当前立场：${tx.faction.stance}），该方成员或关联人士开始主动介入主角所在场景。`,
           status: "triggered",
           oneTime: true,
           createdTurn: state.turn,
@@ -332,6 +332,135 @@ export function evaluateCausalCascades(args: {
           appliedTurn: state.turn,
         },
       });
+    }
+  }
+
+  // 7. `dice_roll` -> critical failure/success ripples into `sceneTension` + `consequence_echo`
+  if (tx.kind === "roll_record" && tx.roll) {
+    const r = tx.roll;
+    if (r.critical === "nat_min") {
+      const echoId = `echo_critfail_t${r.turn}_${r.total}`;
+      if (!state.consequences.has(echoId)) {
+        derived.push({
+          kind: "tension_set",
+          value: Math.min(10, (state.sceneTension ?? 3) + 2),
+          reason: `dice_nat_min:${r.reason || r.expression}`,
+        });
+        derived.push({
+          kind: "consequence_upsert",
+          echo: {
+            id: echoId,
+            choice: `检定大失败（${r.expression}→${r.total}）：${r.reason || "高风险行动"}`,
+            consequence: "现场局势恶化或留下明显破绽，后续行动面临更高阻力",
+            entities: state.presentNpcs.slice(0, 3),
+            weight: "medium",
+            plantedTurn: state.turn,
+            status: "pending",
+          },
+        });
+      }
+    } else if (r.critical === "nat_max" && (state.sceneTension ?? 3) >= 5) {
+      derived.push({
+        kind: "tension_set",
+        value: Math.max(2, (state.sceneTension ?? 3) - 1),
+        reason: `dice_nat_max:${r.reason || r.expression}`,
+      });
+    }
+  }
+
+  // 8. `belief_update` -> smooth `pair_bond` tension sync (skip commitment-originated beliefs to avoid double-counting)
+  if (
+    tx.kind === "belief_update" &&
+    tx.emotionalTone &&
+    !(tx.id && tx.id.startsWith("belief_fulfilled_")) &&
+    !tx.activatingEvent.startsWith("违背承诺：")
+  ) {
+    const tone = tx.emotionalTone.toLowerCase();
+    const delta =
+      tone === "betrayed" || tone === "hostile" || tone === "furious"
+        ? -8
+        : tone === "suspicious" || tone === "guarded" || tone === "wary"
+          ? -4
+          : tone === "trusting" || tone === "devoted" || tone === "grateful" || tone === "warm"
+            ? 6
+            : 0;
+    if (delta !== 0) {
+      const known = new Set<string>([
+        ...state.activeCharacters,
+        ...Object.keys(state.voiceAnchors),
+        ...Object.keys(state.cfsmDefs),
+        ...Object.keys(state.cfsmStates),
+      ]);
+      const hctx = { knownCharacterNames: known, personaName: state.currentPersona?.name };
+      const aCanon = canonicalizeActorName(tx.actorId, hctx) ?? tx.actorId.trim();
+      const bCanon = canonicalizeActorName(tx.target, hctx) ?? tx.target.trim();
+      if (aCanon && bCanon && aCanon.toLowerCase() !== bCanon.toLowerCase()) {
+        const bondKey = makePairBondKey(aCanon, bCanon);
+        const existingBond = state.pairBonds[bondKey];
+        if (existingBond && existingBond.updatedTurn < state.turn) {
+          const nextTension = Math.max(-100, Math.min(100, existingBond.tension + delta));
+          derived.push({
+            kind: "pair_bond_upsert",
+            bond: { ...existingBond, tension: nextTension, updatedTurn: state.turn },
+          });
+        }
+      }
+    }
+  }
+
+  // 9. `encounter_set` -> automatic `sceneTension` elevation on start & post-climax cooldown on clear (null)
+  if (tx.kind === "encounter_set") {
+    if (tx.encounter && (state.sceneTension ?? 3) < 7) {
+      derived.push({
+        kind: "tension_set",
+        value: 7,
+        reason: `encounter_start:${tx.encounter.title}`,
+      });
+    } else if (tx.encounter === null && (state.sceneTension ?? 3) > 4) {
+      derived.push({
+        kind: "tension_set",
+        value: 4,
+        reason: "encounter_clear",
+      });
+    }
+  }
+
+  // 10. Genre-Universal `stat_patch` danger/pressure threshold -> automatic mechanical `condition` upsert/clear
+  if (tx.kind === "stat_patch") {
+    const actorClean = tx.actorId.trim();
+    const actorLow = actorClean.toLowerCase();
+    const actorStats = state.stats[actorClean] ?? state.stats[Object.keys(state.stats).find((k) => k.toLowerCase() === actorLow) ?? ""];
+    const actorBounds = state.statBounds[actorClean] ?? state.statBounds[Object.keys(state.statBounds).find((k) => k.toLowerCase() === actorLow) ?? ""];
+    const statVal = actorStats?.[tx.key];
+    const b = actorBounds?.[tx.key];
+    if (typeof statVal === "number" && Number.isFinite(statVal) && b && typeof b.max === "number" && b.max > (b.min ?? 0)) {
+      const min = b.min ?? 0;
+      const ratio = (statVal - min) / (b.max - min);
+      const isDepletingVital = /^(?:hp|生命|生命值|血量|体力|体力值|健康|san|理智|理智值|精神|精力|energy|health|stamina|sanity)$/i.test(tx.key.trim());
+      const isEscalatingPressure = /^(?:压力|压力值|stress|疲劳|怀疑度|暴露度|suspicion|exposure|heat)$/i.test(tx.key.trim());
+      if (isDepletingVital) {
+        const condId = `${actorLow}::stat_low_${tx.key.trim().toLowerCase()}`;
+        const label = /^(?:san|理智|理智值|精神|sanity)$/i.test(tx.key.trim()) ? "精神濒危" : "状态危急";
+        if (ratio <= 0.2 && !state.conditions[condId]) {
+          derived.push({
+            kind: "condition_upsert",
+            condition: { id: condId, actorId: actorClean, label, effect: `${tx.key} 低于 20%`, remainingTurns: null, appliedTurn: state.turn },
+          });
+        } else if (ratio > 0.3 && state.conditions[condId]) {
+          derived.push({ kind: "condition_remove", id: condId, reason: "causal_stat_recovered" });
+        }
+      } else if (isEscalatingPressure) {
+        const condId = `${actorLow}::stat_high_${tx.key.trim().toLowerCase()}`;
+        const label = /^(?:怀疑度|暴露度|suspicion|exposure)$/i.test(tx.key.trim()) ? "高度暴露" : "高压临界";
+        if (ratio >= 0.85 && !state.conditions[condId]) {
+          derived.push({
+            kind: "condition_upsert",
+            condition: { id: condId, actorId: actorClean, label, effect: `${tx.key} 高于 85%`, remainingTurns: null, appliedTurn: state.turn },
+          });
+        } else if (ratio < 0.7 && state.conditions[condId]) {
+          derived.push({ kind: "condition_remove", id: condId, reason: "causal_stat_recovered" });
+        }
+      }
     }
   }
 

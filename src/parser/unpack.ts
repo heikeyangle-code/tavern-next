@@ -330,11 +330,29 @@ export function sniffJsonInput(obj: Record<string, unknown>): UnpackedInput {
   if (spec === "chara_card_v2") {
     return { kind: "card", specOrigin: "v2", rawJson: obj, assets: [], warnings: [] };
   }
+  // Support wrapped single-file preset shares (e.g. `.dsh-preset.json` / `{ preset: { format: "sillytavern", data: { ... } } }`)
+  if (
+    obj.preset &&
+    typeof obj.preset === "object" &&
+    !Array.isArray(obj.preset) &&
+    (obj.preset as Record<string, unknown>).data &&
+    typeof (obj.preset as Record<string, unknown>).data === "object" &&
+    Array.isArray(((obj.preset as Record<string, unknown>).data as Record<string, unknown>).prompts)
+  ) {
+    const inner = { ...((obj.preset as Record<string, unknown>).data as Record<string, unknown>) };
+    const metaName =
+      obj.metadata && typeof obj.metadata === "object" && typeof (obj.metadata as Record<string, unknown>).name === "string"
+        ? String((obj.metadata as Record<string, unknown>).name).trim()
+        : "";
+    if (metaName && !inner.name) inner.name = metaName;
+    return { kind: "preset", rawJson: inner, warnings: ["已自动解包单文件分享预设格式"] };
+  }
   if (
     Array.isArray(obj.prompts) &&
     (Array.isArray(obj.prompt_order) ||
       typeof obj.temperature === "number" ||
-      typeof obj.openai_max_context === "number")
+      typeof obj.openai_max_context === "number" ||
+      obj.prompts.some((p) => Boolean(p && typeof p === "object" && typeof (p as Record<string, unknown>).identifier === "string")))
   ) {
     return { kind: "preset", rawJson: obj, warnings: [] };
   }

@@ -171,6 +171,24 @@ export interface SessionCompactEvent {
   [key: string]: unknown;
 }
 
+export interface PiUsageRecord {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  totalTokens?: number;
+  cost?: {
+    input?: number;
+    output?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+    total?: number;
+  };
+  model?: string;
+  provider?: string;
+  [key: string]: unknown;
+}
+
 export interface PiToolDefinition {
   name: string;
   label: string;
@@ -179,6 +197,7 @@ export interface PiToolDefinition {
   promptGuidelines?: string[];
   parameters: Record<string, unknown>;
   defaultActive?: boolean;
+  exposure?: "direct" | "model-only" | "codemode" | "deferred" | "hidden";
   executionMode?: "parallel" | "sequential";
   annotations?: {
     readOnlyHint?: boolean;
@@ -193,7 +212,7 @@ export interface PiToolDefinition {
     signal?: AbortSignal,
     onUpdate?: (update: unknown) => void,
     ctx?: PiExtensionContext,
-  ): Promise<{ content: PiContentBlock[]; details?: unknown; isError?: boolean }>;
+  ): Promise<{ content: PiContentBlock[]; details?: unknown; isError?: boolean; usage?: PiUsageRecord }>;
   renderCall?(args: Record<string, unknown>, theme: unknown): unknown;
   renderResult?(
     result: { content: PiContentBlock[]; details?: unknown; isError?: boolean },
@@ -240,6 +259,8 @@ export interface PiExtensionAPI {
   getAllTools?(): Array<{ name: string; [key: string]: unknown }>;
   setActiveTools(names: string[]): void;
   appendEntry(customType: string, data: unknown): void;
+  appendUsage?(usage: PiUsageRecord): void;
+  setSessionName?(name: string): void;
   sendMessage(
     message: { customType: string; content: string | PiContentBlock[]; display: boolean; details?: unknown },
     options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
@@ -575,6 +596,12 @@ export interface CompiledPresetPrompt {
   zone: "zone1" | "zone3";
   depth: number;
   order: number;
+  /** True when ST preset specified `injection_position === 1` with `depth > 0` (@D in-chat depth prompt). */
+  isDepthInjection?: boolean;
+  /** Official ST `injection_trigger` filter (e.g. ["normal", "continue", "impersonate", "swipe", "regenerate", "quiet"]). Empty/undefined = all triggers. */
+  triggers?: string[];
+  /** Official ST `forbid_overrides` flag. */
+  forbidOverrides?: boolean;
 }
 
 export interface CompiledPreset {
@@ -584,19 +611,43 @@ export interface CompiledPreset {
   zone3Prompts: CompiledPresetPrompt[];
   utilityPrompts: {
     newChat?: string;
+    newGroupChat?: string;
+    newExampleChat?: string;
+    groupNudge?: string;
     continueNudge?: string;
+    continuePrefill?: boolean;
+    continuePostfix?: string;
     impersonation?: string;
+    sendIfEmpty?: string;
     wiFormat?: string;
+    scenarioFormat?: string;
+    personalityFormat?: string;
+    namesBehavior?: number;
   };
   sampling: {
     temperature?: number;
     topP?: number;
     topK?: number;
+    minP?: number;
     frequencyPenalty?: number;
     presencePenalty?: number;
+    repetitionPenalty?: number;
     maxTokens?: number;
     maxContext?: number;
+    seed?: number;
+    reasoningEffort?: string;
+    showThoughts?: boolean;
+    stopStrings?: string[];
   };
+  /** SPreset / SillyTavern prompt post-processing & assistant prefill settings. */
+  postProcessing?: {
+    squashPrompts?: boolean;
+    promptPostProcessing?: string;
+    assistantPrefill?: string;
+  };
+  /** Official ST Regex Preset Binder (`extensions.regex_scripts`) split by display vs prompt channels. */
+  displayRegexRules?: CompiledRegexRule[];
+  promptRegexRules?: CompiledRegexRule[];
   strippedCount: number;
   warnings: string[];
 }
@@ -939,7 +990,7 @@ export interface EmbeddingConfig {
   apiKey?: string;
 }
 
-export type SettlementMode = "off" | "tool-assisted" | "sidecar-light";
+export type SettlementMode = "off" | "tool-assisted" | "full-tools" | "sidecar-light";
 export type HudMode = "minimal" | "full" | "off";
 export type PacingMode = "relaxed" | "balanced" | "dramatic";
 export type ResponseLengthMode = "concise" | "standard" | "novel";
@@ -982,6 +1033,8 @@ export type RpTxEntry =
       innerMonologue?: boolean;
       applyPresetSampling?: boolean;
       cyoaChoices?: boolean;
+      exposeWriteTools?: boolean;
+      trueDepthInjection?: boolean;
     }
   | { kind: "persona_set"; persona: PersonaProfile }
   | { kind: "note_set"; note: DirectorNote }
@@ -1162,6 +1215,10 @@ export interface SessionRpState {
   conditions: Record<string, ActiveCondition>;
   lastRoll: RollRecord | null;
   cyoaChoices?: boolean;
+  /** Optional opt-in to also expose rp_state_patch & rp_fact_commit in tool-assisted mode. */
+  exposeWriteTools?: boolean;
+  /** When true (default when preset has @D prompts), use KV-Cache-safe Anchor-Frozen @D injection in Zone 2. */
+  trueDepthInjection?: boolean;
   workingContextPins?: WorkingContextPin[];
   workingContextMutes?: Record<string, number>;
 }

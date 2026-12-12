@@ -790,8 +790,16 @@ async function importSingleFile(
     rawPassthrough: rawMode,
   });
   saveCompiledPreset(targetDir, preset);
+  const depthCount = preset.zone3Prompts.filter((p) => p.isDepthInjection && p.depth > 0).length;
+  const regexCount = (preset.displayRegexRules?.length ?? 0) + (preset.promptRegexRules?.length ?? 0);
+  const extras: string[] = [];
+  if (depthCount > 0) extras.push(`@D 深度插入 ${depthCount} 条`);
+  if (regexCount > 0) extras.push(`内置正则 ${regexCount} 条`);
+  if (preset.postProcessing?.assistantPrefill) extras.push("含 Assistant Prefill");
+  if (preset.postProcessing?.squashPrompts) extras.push("已开启消息挤压");
+  const extraStr = extras.length > 0 ? `（${extras.join(" · ")}）` : "";
   ctx.ui.notify(
-    `已导入酒馆预设「${preset.name}」：静态设定 ${preset.zone1Prompts.length} 段 / 动态提示 ${preset.zone3Prompts.length} 段`,
+    `已导入酒馆预设「${preset.name}」：静态 ${preset.zone1Prompts.length} 段 / 动态 ${preset.zone3Prompts.length} 段${extraStr}`,
     "info",
   );
   if (rt.getState().active) {
@@ -2368,11 +2376,12 @@ export async function actionSetSettlementMode(
   }
   const arg = argsText.trim() as SettlementMode;
   let next: SettlementMode | undefined;
-  if (arg === "off" || arg === "tool-assisted" || arg === "sidecar-light") {
+  if (arg === "off" || arg === "tool-assisted" || arg === "full-tools" || arg === "sidecar-light") {
     next = arg;
   } else {
     const pick = await ctx.ui.select(`⚙ 引擎运行模式（当前：${state.settlementMode === "tool-assisted" ? "全能模式" : state.settlementMode === "sidecar-light" ? "纯文学后台" : "纯聊天"}）`, [
-      "tool-assisted — 全能模式（默认 · 最强，单模型实时掷骰/控账/联动）",
+      "tool-assisted — 全能模式（默认 · 单模型随行 [[RP_DELTA]] + 漂移自愈 + 视角隔离）",
+      "full-tools — 全工具直控模式（暴露全部 7 个 RP 工具，免 [[RP_DELTA]] 文本语法）",
       "sidecar-light — 纯文学后台（独立小模型静默记账，仍保留掷骰）",
       "off — 纯聊天（关闭自动工具与记账）",
     ]);
@@ -5440,7 +5449,7 @@ export async function actionImportWorldSave(
     cfgPatch.hudMode = snap.hudMode;
     hasCfgPatch = true;
   }
-  if (snap.settlementMode === "off" || snap.settlementMode === "tool-assisted" || snap.settlementMode === "sidecar-light") {
+  if (snap.settlementMode === "off" || snap.settlementMode === "tool-assisted" || snap.settlementMode === "full-tools" || snap.settlementMode === "sidecar-light") {
     cfgPatch.settlementMode = snap.settlementMode;
     hasCfgPatch = true;
   }

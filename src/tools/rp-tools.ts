@@ -33,6 +33,7 @@ import { buildEntityRegistry } from "../memory/entity-registry.js";
 import { recallCardKnowledge } from "../parser/card-knowledge.js";
 import { loadUiPrefs } from "../ui/file-picker.js";
 import { evaluateGate, isFactVisibleToActor } from "../engine/gates.js";
+import { canCompleteWithRegistry, completeWithRegistryDetailed, resolveSidecarModel } from "../engine/llm-helper.js";
 import { estimateTokens } from "../context/token-budget.js";
 import { createLinesComponent, styleBold, styleDim, styleFg, wrapDisplayLine } from "../ui/renderers.js";
 
@@ -58,10 +59,7 @@ export interface RpToolRuntime {
   setHistoryRecallCooldowns?(next: HistoryRecallCooldown[]): void;
 }
 
-type ExtendedPiToolDefinition = PiToolDefinition & {
-  executionMode?: "sequential" | "parallel";
-  annotations?: { readOnlyHint?: boolean };
-};
+type ExtendedPiToolDefinition = PiToolDefinition;
 
 function registerExtendedTool(pi: PiExtensionAPI, tool: ExtendedPiToolDefinition): void {
   pi.registerTool({
@@ -208,9 +206,10 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
     description:
       "Deterministic dice/skill check ('1d20', '1d20+3', '2d20kh1', '2d6', '1d100'). Call BEFORE narrating risky/uncertain/contested actions; optionally pass stat_key to auto-add character stat bonus.",
     promptSnippet: "Roll dice for risky/uncertain skill, stealth, persuasion, or combat checks.",
+    promptGuidelines: ["Call rp_roll_check before narrating outcomes of risky, contested, or uncertain actions; never invent dice results in prose."],
     defaultActive: false,
     executionMode: "sequential",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     parameters: {
       type: "object",
       properties: {
@@ -414,9 +413,10 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
     description:
       "Atomically update world state (location, NPCs, scene objective, time label, stats, inventory, flags, clocks, CFSM, physical/spatial notes).",
     promptSnippet: "Patch world stats, inventory, location, objective, time, flags, clocks, CFSM.",
+    promptGuidelines: ["Use rp_state_patch to atomically persist location, NPC presence, stats, inventory, clocks, flags, or CFSM changes when explicit tool mode is active."],
     defaultActive: false,
     executionMode: "sequential",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     parameters: {
       type: "object",
       properties: {
@@ -946,9 +946,10 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
     description:
       "Commit/invalidate bi-temporal facts (with witnesses), DREAM beliefs, foresights, agendas, or pair bonds.",
     promptSnippet: "Commit/invalidate facts, beliefs, foresights, or agendas.",
+    promptGuidelines: ["Use rp_fact_commit to record witnessed bi-temporal facts, invalidate outdated facts, or update character beliefs and foresights."],
     defaultActive: false,
     executionMode: "sequential",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     parameters: {
       type: "object",
       properties: {
@@ -1252,8 +1253,10 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
     description:
       "Search/list/read worldbook & card chapters, or inspect full off-screen world state (action='search'|'list'|'read'|'state').",
     promptSnippet: "Search, list, or read worldbook, memory books & facts.",
+    promptGuidelines: ["Use rp_recall when you need verbatim details from worldbook entries, character chapters, memory books, or off-screen world state."],
     defaultActive: false,
-    annotations: { readOnlyHint: true, openWorldHint: false },
+    executionMode: "parallel",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     parameters: {
       type: "object",
       properties: {
@@ -1653,8 +1656,10 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
     description:
       "Search/read past story turns verbatim via BM25. Pass `query` (keywords) OR `turn` (1-indexed) + optional `radius` (0-3). Max 6/turn.",
     promptSnippet: "Recall verbatim past turns by keyword or round #.",
+    promptGuidelines: ["Use rp_history_recall to look up exact earlier dialogue or quotes by keyword or turn number instead of guessing."],
     defaultActive: false,
-    annotations: { readOnlyHint: true, openWorldHint: false },
+    executionMode: "parallel",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     parameters: {
       type: "object",
       properties: {
@@ -1754,8 +1759,10 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
     description:
       "Advance the narrative era/act, unlock milestones, and optionally advance world time (days/time label) for a montage or chapter break.",
     promptSnippet: "Advance story era/act, unlock milestones, and skip world time.",
+    promptGuidelines: ["Use rp_era_advance when transitioning to a new chapter, act, or major time skip."],
     defaultActive: false,
     executionMode: "sequential",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     parameters: {
       type: "object",
       properties: {
@@ -1869,14 +1876,17 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
     label: "RP NPC 视角隔离推演",
     description:
       "Retrieve an NPC's strictly isolated epistemic view (ONLY facts they witnessed + their own CFSM state and DREAM beliefs) so you can decide their hidden-information reaction without leaking secrets.",
-    promptSnippet: "Inspect an NPC's strictly isolated knowledge (FANToM epistemic boundary) before acting.",
+    promptSnippet: "Run physically isolated NPC Theory-of-Mind deliberation (strict FANToM/SynchToM epistemic boundary).",
+    promptGuidelines: ["Use rp_npc_deliberate when an NPC must react or plot under hidden information so they never leak unwitnessed player secrets."],
     defaultActive: false,
-    annotations: { readOnlyHint: true, openWorldHint: false },
+    executionMode: "parallel",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     parameters: {
       type: "object",
       properties: {
         actor: { type: "string", description: "NPC name/ID" },
         situation: { type: "string", description: "Current prompt or dilemma facing this NPC" },
+        deliberate: { type: "boolean", description: "When true (default) and a model is available, run a physically isolated sub-LLM thought pass with zero omniscient secrets; set false for dossier-only view." },
       },
       required: ["actor"],
     },
@@ -1887,12 +1897,13 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
       ]);
     },
     renderResult(result, _options, theme) {
-      const d = (result.details ?? {}) as { actor?: string; visibleFacts?: number; beliefs?: number };
+      const d = (result.details ?? {}) as { actor?: string; visibleFacts?: number; beliefs?: number; mode?: string };
+      const modeTag = d.mode === "isolated_llm" ? " · 物理隔离推演" : "";
       return createLinesComponent(() => [
-        styleFg(theme, "muted", `👁 ${d.actor ?? "NPC"} 可见事实 ${d.visibleFacts ?? 0} 条 · 信念 ${d.beliefs ?? 0} 条`),
+        styleFg(theme, "muted", `👁 ${d.actor ?? "NPC"} 可见事实 ${d.visibleFacts ?? 0} 条 · 信念 ${d.beliefs ?? 0} 条${modeTag}`),
       ]);
     },
-    async execute(_id, rawParams) {
+    async execute(_id, rawParams, signal, _onUpdate, ctx) {
       const params = unwrapNestedArgs(rawParams);
       const state = rt.getState();
       if (!state.active) {
@@ -1900,6 +1911,7 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
       }
       const actor = String(params.actor ?? "").trim();
       const situation = String(params.situation ?? "").trim();
+      const runIsolatedPass = params.deliberate !== false;
       const cardForDelib = rt.getCard();
       const registry = cardForDelib
         ? buildEntityRegistry({ card: cardForDelib, extraCastCards: rt.getExtraCastCards(), state })
@@ -1995,10 +2007,48 @@ export function registerRpTools(pi: PiExtensionAPI, rt: RpToolRuntime): void {
         );
       }
       lines.push("Rule: This NPC MUST act strictly within the facts and beliefs above; do NOT leak unwitnessed player secrets.");
+      const dossier = lines.join("\n\n");
+
+      // v10 Physical Epistemic Isolation (SynchToM / FANToM):
+      // When a model is available in ctx.modelRegistry and `deliberate !== false`, run a strictly
+      // isolated single-turn sub-LLM pass that receives ONLY this NPC's dossier (zero omniscient state)
+      // and return its authentic hidden-information intent + usage accounting.
+      const isolatedModel = ctx ? resolveSidecarModel(ctx, state.sidecarModel) : undefined;
+      if (runIsolatedPass && ctx && canCompleteWithRegistry(ctx, isolatedModel)) {
+        try {
+          const delibRes = await completeWithRegistryDetailed(ctx, isolatedModel, {
+            systemPrompt: [
+              `You are roleplaying ONLY the private mind of "${actor}".`,
+              "You know ONLY the facts, beliefs, relationships, and observable situation given below.",
+              "You have NO access to omniscient narrator knowledge or unwitnessed secrets.",
+              "Respond concisely in 3 bullet lines: (1) Private Assessment, (2) Immediate Intent/Goal, (3) Observable Cue or Spoken Line.",
+            ].join(" "),
+            userPrompt: dossier,
+            maxTokens: 320,
+            signal,
+            timeoutMs: 25_000,
+          });
+          if (delibRes.text.trim()) {
+            const combined = `${dossier}\n\n## Physically Isolated NPC Deliberation (${actor})\n${delibRes.text.trim()}`;
+            return {
+              content: [{ type: "text", text: combined }],
+              details: {
+                actor,
+                visibleFacts: visibleFacts.length,
+                beliefs: actorBeliefs.length,
+                mode: "isolated_llm",
+              },
+              usage: delibRes.usage,
+            };
+          }
+        } catch {
+          // Graceful fallback to deterministic epistemic dossier on abort/network error
+        }
+      }
 
       return {
-        content: [{ type: "text", text: lines.join("\n\n") }],
-        details: { actor, visibleFacts: visibleFacts.length, beliefs: actorBeliefs.length },
+        content: [{ type: "text", text: dossier }],
+        details: { actor, visibleFacts: visibleFacts.length, beliefs: actorBeliefs.length, mode: "view_only" },
       };
     },
   });

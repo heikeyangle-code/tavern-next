@@ -21,7 +21,7 @@ import type {
   SessionRpState,
 } from "../types.js";
 import { RP_ENTRY_TYPE, applyRpTx } from "./state-replay.js";
-import { canCompleteWithRegistry, completeWithRegistry, extractJsonObject, resolveSidecarModel } from "./llm-helper.js";
+import { canCompleteWithRegistry, completeWithRegistryDetailed, extractJsonObject, reportOutOfBandUsage, resolveSidecarModel } from "./llm-helper.js";
 import { computeCheckedStatValue, resolveCanonicalStatKey, validateCfsmTransition, validateInventoryPatch } from "./cfsm.js";
 import type { EntityRegistry } from "../memory/entity-registry.js";
 import { selectFactsForConflictCheck } from "../memory/bitemporal.js";
@@ -98,9 +98,12 @@ export async function runSidecarLightSettlement(options: {
   lastUserText: string;
   lastAssistantText: string;
   registry?: EntityRegistry;
+  /** When true, permits drift-guard catch-up sync in `tool-assisted` mode when main model omitted `[[RP_DELTA]]`. */
+  allowDriftCatchup?: boolean;
 }): Promise<number> {
-  const { pi, ctx, state, getState, isStale, commitTx, lastUserText, lastAssistantText, registry } = options;
-  if (!state.active || state.settlementMode !== "sidecar-light") return 0;
+  const { pi, ctx, state, getState, isStale, commitTx, lastUserText, lastAssistantText, registry, allowDriftCatchup } = options;
+  const modeAllowed = state.settlementMode === "sidecar-light" || (allowDriftCatchup === true && state.settlementMode === "tool-assisted");
+  if (!state.active || !modeAllowed) return 0;
   if (!lastAssistantText.trim()) return 0;
 
   const model = resolveSidecarModel(ctx, state.sidecarModel);
@@ -233,12 +236,14 @@ export async function runSidecarLightSettlement(options: {
       `Player (${state.currentPersona.name}): ${lastUserText.slice(0, 700)}\n` +
       `Narrative: ${lastAssistantText.slice(0, 1800)}`;
 
-    const rawText = await completeWithRegistry(ctx, model, {
+    const llmRes = await completeWithRegistryDetailed(ctx, model, {
       systemPrompt,
       userPrompt,
       maxTokens: 2048,
       signal: ctx.signal,
     });
+    reportOutOfBandUsage(pi, llmRes.usage);
+    const rawText = llmRes.text;
     if (!rawText) {
       state.lastSidecarStatus = { turn: state.turn, ok: false, summary: "empty sidecar response" };
       return 0;

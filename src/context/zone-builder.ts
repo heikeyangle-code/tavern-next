@@ -33,6 +33,7 @@ import type {
   StoryletEntry,
 } from "../types.js";
 import { evaluateMacros, type MacroContext } from "../parser/macros.js";
+import { promptMatchesTrigger } from "../parser/preset.js";
 import { computeMessageFingerprint } from "../engine/state-replay.js";
 import { selectFactsForZone3 } from "../memory/bitemporal.js";
 import { evaluateGate, isFactVisibleToActor, partitionEpistemicFacts } from "../engine/gates.js";
@@ -118,37 +119,41 @@ function buildEngineProtocol(
   if (toolHints.length > 0) {
     lines.push(`- Active tools (skip on pure casual chat, invoke promptly when triggered): ${toolHints.join("; ")}.`);
   }
-  if (hasWriteTools) {
+  if (Boolean(options?.inlineDeltaEnabled)) {
     const mods = options?.modules;
     const isWorldArch =
       archetype === "rpg-sandbox" || archetype === "epic-saga" || archetype === "mystery" || archetype === "ensemble";
-    const coreKeys = [
+    const slimCoreKeys = [
       "`loc: 地点 | NPC1, NPC2`",
       "`time:`",
       "`obj:`",
       "`fact: 事实 [witness: ...]`",
-      "`fact_off: 旧事实ID`",
-      "`clue: 线索 | 指向`",
-      "`spatial: 空间遮挡说明`",
-      "`spread: 事实ID -> NPC`",
       "`belief: A->B: 信念 | 诱因`",
-      "`echo: 选择 -> 后果` / `echo_done: ID`",
-      "`promise: A->B: 承诺 | due: TN` / `promise_done: ID` / `promise_broken: ID`",
+      "`promise: A->B: 承诺 | due: TN` / `promise_done: ID`",
       "`phys: 角色 | outfit=... | pose=...`",
       "`cfsm: 角色.轴 -> 状态`",
       "`bond: A<->B | 立场 | ±N`",
-      "`agenda: 角色 | 目标 | 行动 | eta:3` / `agenda_done: 角色`",
-      "`cond: 角色 | 状态 | 3t` / `cond_off: 角色 | 状态`",
       "`tension: 0-10|±N`",
-      "`flag: 键=true`",
-      "`hook: 伏笔 | 提示` / `hook_done: ID`",
-      "`storylet_add: 标题 | 触发剧情` / `storylet_done: ID`",
     ];
+    const extendedWorldKeys = isWorldArch
+      ? [
+          "`fact_off: 旧事实ID`",
+          "`clue: 线索 | 指向`",
+          "`spatial: 空间遮挡说明`",
+          "`spread: 事实ID -> NPC`",
+          "`echo: 选择 -> 后果` / `echo_done: ID`",
+          "`agenda: 角色 | 目标 | 行动 | eta:3` / `agenda_done: 角色`",
+          "`cond: 角色 | 状态 | 3t` / `cond_off: 角色 | 状态`",
+          "`flag: 键=true`",
+          "`hook: 伏笔 | 提示` / `hook_done: ID`",
+          "`storylet_add: 标题 | 触发剧情` / `storylet_done: ID`",
+        ]
+      : [];
     const moduleKeys: string[] = [];
-    if (mods?.stats !== false || isWorldArch) moduleKeys.push("`stat: 角色.键 +N`");
-    if (mods?.inventory !== false || isWorldArch) moduleKeys.push("`inv: 角色.物品 ±N`");
-    if (mods?.clocks !== false || isWorldArch) moduleKeys.push("`clock: ID +1`");
-    if (mods?.stages !== false || archetype === "epic-saga") moduleKeys.push("`stage: 幕次`");
+    if (mods?.stats === true || isWorldArch) moduleKeys.push("`stat: 角色.键 +N`");
+    if (mods?.inventory === true || isWorldArch) moduleKeys.push("`inv: 角色.物品 ±N`");
+    if (mods?.clocks === true || isWorldArch) moduleKeys.push("`clock: ID +1`");
+    if (mods?.stages === true || archetype === "epic-saga") moduleKeys.push("`stage: 幕次`");
     if (isWorldArch || mods?.stats || mods?.clocks || mods?.stages) {
       moduleKeys.push(
         "`route: 地A<->地B | 耗时`",
@@ -157,7 +162,7 @@ function buildEngineProtocol(
       );
     }
     lines.push(
-      `- Prose-first sync: Write uninterrupted literary prose FIRST. Only when concrete state changes (omit on pure banter turns; update at most 2–4 changed fields per turn), append a compact \`[[RP_DELTA]]...[[/RP_DELTA]]\` block at the very end (stripped before display). Keys: ${[...coreKeys, ...moduleKeys].join(", ")}.`,
+      `- Prose-first sync: Write uninterrupted literary prose FIRST. Only when concrete state changes (omit on pure banter turns; update at most 2–4 changed fields per turn), append a compact \`[[RP_DELTA]]...[[/RP_DELTA]]\` block at the very end (stripped before display). Keys: ${[...slimCoreKeys, ...extendedWorldKeys, ...moduleKeys].join(", ")}.`,
     );
   }
   if (!hasWriteTools) {
@@ -321,6 +326,7 @@ export function buildZone1FrozenPrefix(options: {
   // 2. Preset Zone 1 prompts (before chatHistory)
   if (preset && preset.zone1Prompts.length > 0) {
     const presetText = preset.zone1Prompts
+      .filter((p) => promptMatchesTrigger(p, "normal"))
       .map((p) => evaluateMacros(p.content, macroCtx))
       .filter((s) => s.trim().length > 0)
       .join("\n\n");
@@ -346,10 +352,22 @@ export function buildZone1FrozenPrefix(options: {
       charParts.push(evaluateMacros(card.frozen.description, macroCtx));
     }
     if (card.frozen.personality.trim()) {
-      charParts.push(`## Personality\n${evaluateMacros(card.frozen.personality, macroCtx)}`);
+      const pBody = evaluateMacros(card.frozen.personality, macroCtx);
+      const pFmt = preset?.utilityPrompts?.personalityFormat;
+      if (pFmt && pFmt.includes("{{personality}}")) {
+        charParts.push(pFmt.replace(/\{\{personality\}\}/gi, () => pBody));
+      } else {
+        charParts.push(`## Personality\n${pBody}`);
+      }
     }
     if (card.frozen.scenario.trim()) {
-      charParts.push(`## Scenario\n${evaluateMacros(card.frozen.scenario, macroCtx)}`);
+      const sBody = evaluateMacros(card.frozen.scenario, macroCtx);
+      const sFmt = preset?.utilityPrompts?.scenarioFormat;
+      if (sFmt && sFmt.includes("{{scenario}}")) {
+        charParts.push(sFmt.replace(/\{\{scenario\}\}/gi, () => sBody));
+      } else {
+        charParts.push(`## Scenario\n${sBody}`);
+      }
     }
   }
   sections.push(charParts.join("\n\n"));
@@ -430,6 +448,8 @@ export interface Zone3BuildOptions {
   extraCastCards?: CompiledCard[];
   state: SessionRpState;
   preset?: CompiledPreset | null;
+  /** When true, skip `@D` (depth > 0) preset prompts from Zone 3 tail because Anchor-Frozen @D injection places them in Zone 2. */
+  excludeDepthInjected?: boolean;
   recalledLore: CompiledLoreEntry[];
   allLoreEntries?: CompiledLoreEntry[];
   recalledCardPassages?: CardKnowledgeRecallResult["passages"];
@@ -1286,9 +1306,11 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
     );
   }
 
-  // 5. Preset Zone 3 tail prompts (sorted by depth desc)
+  // 5. Preset Zone 3 tail prompts (sorted by depth desc; skip @D depth>0 if Anchor-Frozen @D handles them)
   if (preset && preset.zone3Prompts.length > 0) {
     for (const p of preset.zone3Prompts) {
+      if (!promptMatchesTrigger(p, "normal")) continue;
+      if (options.excludeDepthInjected && p.isDepthInjection && p.depth > 0) continue;
       const evaluated = evaluateMacros(p.content, macroCtx).trim();
       if (evaluated) pushSection(evaluated, 1);
     }
@@ -1369,11 +1391,38 @@ export function buildZone3TransientTailWithStats(options: Zone3BuildOptions): { 
  * & attach Zone 3 ONLY to the very last message of the outbound copy.
  * Guarantees Zone 2 prefix history objects are NEVER mutated (even during tool-call loops).
  */
+export interface DepthPromptItem {
+  id: string;
+  depth: number;
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
+export interface AttachZone3Options {
+  /** Active SillyTavern `@D` (`depth > 0`) prompts to inject via KV-Cache-safe Anchor-Frozen positioning. */
+  depthPrompts?: DepthPromptItem[];
+  /** Mutable map (`promptId -> anchored message key`) persisted across turns so @D prompts never shift prefix hashes. */
+  anchorMap?: Map<string, string>;
+  /** Max turn drift beyond nominal depth before re-anchoring an @D prompt (default: 12). */
+  maxAnchorDrift?: number;
+  /** SPreset-compatible squashing of adjacent user messages (never merges toolResult or assistant turns). */
+  squashSystemMessages?: boolean;
+  /** Optional trailing assistant prefill from preset post-processing. */
+  assistantPrefill?: string;
+}
+
+function stableMessageKey(m: PiMessage, idx: number): string {
+  if (typeof m.entryId === "string" && m.entryId) return `eid:${m.entryId}`;
+  if (typeof m.id === "string" && m.id) return `id:${m.id}`;
+  return `fp:${idx}:${computeMessageFingerprint(m)}`;
+}
+
 export function attachZone3ToMessages(
   messages: PiMessage[],
   zone3Text: string,
   hiddenEntryIds: Set<string>,
   hiddenFingerprints?: Set<string>,
+  options?: AttachZone3Options,
 ): PiMessage[] {
   const hasHides = hiddenEntryIds.size > 0 || (hiddenFingerprints?.size ?? 0) > 0;
   const filtered = messages.filter((m) => {
@@ -1390,32 +1439,112 @@ export function attachZone3ToMessages(
     return true;
   });
 
-  if (!zone3Text.trim() || filtered.length === 0) return filtered;
+  if (filtered.length === 0) return filtered;
 
-  const out = filtered.slice();
-  // STRICT KV-CACHE INVARIANT: ALWAYS attach Zone 3 to the VERY LAST message (`out[out.length - 1]`),
+  let out = filtered.slice();
+
+  // 1. Anchor-Frozen `@D` Depth Injection (KV-Cache-safe mid-history injection for SillyTavern presets):
+  // Pins each `@D` prompt to the Zone 2 message key at its initial depth so subsequent turns keep an
+  // identical prefix hash until `maxAnchorDrift` is exceeded.
+  const depthPrompts = options?.depthPrompts?.filter((d) => d.depth > 0 && d.content.trim()) ?? [];
+  if (depthPrompts.length > 0 && out.length > 1) {
+    const anchorMap = options?.anchorMap ?? new Map<string, string>();
+    const maxDrift = Math.max(1, options?.maxAnchorDrift ?? 12);
+    const keyToIdx = new Map<string, number>();
+    out.forEach((m, i) => keyToIdx.set(stableMessageKey(m, i), i));
+
+    // Plan insertions keyed by anchor index in `out` (insert right AFTER anchorIdx, before trailing `depth` msgs)
+    const insertions = new Map<number, PiMessage[]>();
+    for (const dp of depthPrompts) {
+      const existingKey = anchorMap.get(dp.id);
+      let anchorIdx = existingKey !== undefined ? keyToIdx.get(existingKey) : undefined;
+      const distFromEnd = anchorIdx !== undefined ? out.length - 1 - anchorIdx : Infinity;
+      if (anchorIdx === undefined || distFromEnd > dp.depth + maxDrift) {
+        anchorIdx = Math.max(0, out.length - 1 - dp.depth);
+        anchorMap.set(dp.id, stableMessageKey(out[anchorIdx]!, anchorIdx));
+      }
+      const list = insertions.get(anchorIdx) ?? [];
+      list.push({
+        role: dp.role === "assistant" ? "assistant" : "user",
+        content: [{ type: "text", text: dp.content.trim() }],
+        customType: "rp:depth_prompt",
+      });
+      insertions.set(anchorIdx, list);
+    }
+
+    if (insertions.size > 0) {
+      const rebuilt: PiMessage[] = [];
+      for (let i = 0; i < out.length; i++) {
+        rebuilt.push(out[i]!);
+        const toInsert = insertions.get(i);
+        if (toInsert) {
+          for (const msg of toInsert) rebuilt.push(msg);
+        }
+      }
+      out = rebuilt;
+    }
+  }
+
+  // 2. STRICT KV-CACHE INVARIANT: ALWAYS attach Zone 3 to the VERY LAST message (`out[out.length - 1]`),
   // even if it is a `toolResult` inside a multi-step tool loop. NEVER jump backwards to mutate
   // an earlier `user` message — doing so invalidates the entire `user + toolCall + toolResult` prefix cache!
-  const targetIdx = out.length - 1;
-  const target = out[targetIdx]!;
+  if (zone3Text.trim()) {
+    const targetIdx = out.length - 1;
+    const target = out[targetIdx]!;
+    const payloadToAttach = zone3Text;
 
-  // Because `context` attaches Zone 3 only transiently (never mutating stored user messages),
-  // a trailing `toolResult` has NO Zone 3 on the earlier user turn. Attach the full transient
-  // Zone 3 strictly to `out[last]` so KV-Cache on prior messages stays 100% intact AND the model
-  // retains recalled lore, facts/blind spots, voice anchors, and director rules when writing prose!
-  const payloadToAttach = zone3Text;
+    if (typeof target.content === "string") {
+      out[targetIdx] = {
+        ...target,
+        content: `${target.content}\n\n${payloadToAttach}`,
+      };
+    } else if (Array.isArray(target.content)) {
+      const blocks: PiContentBlock[] = [...target.content, { type: "text", text: `\n\n${payloadToAttach}` }];
+      out[targetIdx] = {
+        ...target,
+        content: blocks,
+      };
+    }
+  }
 
-  if (typeof target.content === "string") {
-    out[targetIdx] = {
-      ...target,
-      content: `${target.content}\n\n${payloadToAttach}`,
-    };
-  } else if (Array.isArray(target.content)) {
-    const blocks: PiContentBlock[] = [...target.content, { type: "text", text: `\n\n${payloadToAttach}` }];
-    out[targetIdx] = {
-      ...target,
-      content: blocks,
-    };
+  // 3. Optional SPreset-compatible message squashing (merge adjacent plain user messages)
+  if (options?.squashSystemMessages && out.length > 1) {
+    const squashed: PiMessage[] = [];
+    for (const msg of out) {
+      const prev = squashed[squashed.length - 1];
+      if (
+        prev &&
+        prev.role === "user" &&
+        msg.role === "user" &&
+        typeof prev.content === "string" &&
+        typeof msg.content === "string"
+      ) {
+        squashed[squashed.length - 1] = { ...prev, content: `${prev.content}\n\n${msg.content}` };
+      } else if (
+        prev &&
+        prev.role === "user" &&
+        msg.role === "user" &&
+        Array.isArray(prev.content) &&
+        Array.isArray(msg.content)
+      ) {
+        squashed[squashed.length - 1] = {
+          ...prev,
+          content: [...prev.content, { type: "text", text: "\n\n" }, ...msg.content],
+        };
+      } else {
+        squashed.push(msg);
+      }
+    }
+    out = squashed;
+  }
+
+  // 4. Optional Assistant Prefill (only when the trailing message is not already assistant)
+  if (options?.assistantPrefill?.trim() && out.length > 0 && out[out.length - 1]!.role !== "assistant") {
+    out.push({
+      role: "assistant",
+      content: [{ type: "text", text: options.assistantPrefill }],
+      customType: "rp:prefill",
+    });
   }
 
   return out;
