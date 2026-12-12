@@ -41,7 +41,6 @@ import {
   actionRecap,
   actionReroll,
   actionSelectPacing,
-  actionSetHud,
   actionSetSettlementMode,
   actionShowShortcuts,
   actionSidePrompt,
@@ -113,7 +112,6 @@ const SUBCOMMANDS: Array<{ value: string; description: string }> = [
   { value: "greet", description: "切换或重发角色开场白" },
   { value: "cast", description: "管理多角色同场共演" },
   { value: "preset", description: "加载或关闭酒馆预设" },
-  { value: "hud", description: "切换 HUD 显示模式 (minimal / full / off)" },
   { value: "mode", description: "切换后台结算模式 (tool-assisted / full-tools / sidecar-light / off)" },
   { value: "raw", description: "切换原味直通模式（跳过酒馆前端壳剥离）" },
   { value: "keys", description: `查看 ${RP_SHORTCUT_LIST.length} 项核心 RP 快捷键速查表` },
@@ -156,7 +154,6 @@ export function makeDashboardRuntime(rt: RpRuntimeHandle): DashboardRuntime {
       setSettlementMode: (c) => actionSetSettlementMode(rt, c, ""),
     exportWorldSave: (ctx) => actionExportWorldSave(rt, ctx, ""),
     importWorldSave: (ctx) => actionImportWorldSave(rt, ctx, ""),
-    setHud: (ctx) => actionSetHud(rt, ctx, ""),
     pickPreset: (ctx) => actionPreset(rt, ctx, ""),
     toggleRawPassthrough: (ctx) => actionToggleRawPassthrough(rt, ctx, ""),
   };
@@ -297,11 +294,6 @@ export function registerRpCommands(pi: PiExtensionAPI, rt: RpRuntimeHandle): voi
       if (sub === "preset") {
         const ids = ["off", ...listPresetIds(cwd)];
         return ids.filter((id) => id.toLowerCase().includes(rest)).map((id) => ({ value: `preset ${id}`, label: id }));
-      }
-      if (sub === "hud") {
-        return ["minimal", "full", "off"]
-          .filter((m) => m.startsWith(rest))
-          .map((m) => ({ value: `hud ${m}`, label: m }));
       }
       if (sub === "pace") {
         return ["relaxed", "balanced", "dramatic"]
@@ -511,9 +503,6 @@ export function registerRpCommands(pi: PiExtensionAPI, rt: RpRuntimeHandle): voi
         case "pace":
         case "pacing":
           await actionSelectPacing(rt, ctx, rest);
-          return;
-        case "hud":
-          await actionSetHud(rt, ctx, rest);
           return;
         case "mode":
           await actionSetSettlementMode(rt, ctx, rest);

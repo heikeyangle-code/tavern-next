@@ -188,7 +188,6 @@ test("HUD full mode renders CFSM, inventory, foresights, and mobile-safe footer 
   );
   const state = createInitialRpState();
   state.active = true;
-  state.hudMode = "full";
   state.archetype = "mystery";
   state.modules = { stats: true, inventory: true, clocks: true, stages: false };
   applyRpTx(state, { kind: "cfsm_define", actorId: "林晚", def: { axis: "信任", states: ["戒备", "信任"], initial: "戒备" } });

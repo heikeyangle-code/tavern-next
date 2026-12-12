@@ -298,7 +298,6 @@ describe("v11 HUD Redesign & Bug Fixes", () => {
       { kind: "clock_tick", beatDelta: 1 },
     ];
     for (const tx of txs) applyRpTx(state, tx);
-    state.hudMode = "full";
 
     const widgets: Record<string, string[] | undefined> = {};
     let statusLine: string | undefined;
@@ -440,7 +439,6 @@ describe("v11 Same-Model Dual-Pass Optimal Defaults", () => {
     assert.equal(state.sidecarModel, undefined);
     assert.equal(state.applyPresetSampling, true);
     assert.equal(state.antiGodmoding, true);
-    assert.equal(state.hudMode, "minimal");
 
     // In default sidecar-light mode, rp_npc_deliberate dynamically unlocks when secrets or multiple NPCs exist
     state.active = true;

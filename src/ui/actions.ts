@@ -17,7 +17,6 @@ import type {
   CompiledLoreEntry,
   CompiledPreset,
   ContextXRaySnapshot,
-  HudMode,
   MemoryBookEntry,
   NarrativePovMode,
   PacingMode,
@@ -2343,25 +2342,6 @@ export async function actionSelectPacing(rt: RpRuntimeHandle, ctx: PiExtensionCo
   rt.commitTx({ kind: "config_patch", pacingMode: mode });
   rt.refreshHud(ctx);
   ctx.ui.notify(`叙事节奏已切换为：${pacingZh[mode]}`, "info");
-}
-
-export async function actionSetHud(rt: RpRuntimeHandle, ctx: PiExtensionContext, argsText: string): Promise<void> {
-  const state = rt.getState();
-  if (!state.active) {
-    ctx.ui.notify("当前会话未开启 RP 模式。", "warning");
-    return;
-  }
-  const arg = argsText.trim() as HudMode;
-  let next: HudMode;
-  if (arg === "minimal" || arg === "full" || arg === "off") {
-    next = arg;
-  } else {
-    next = state.hudMode === "minimal" ? "full" : state.hudMode === "full" ? "off" : "minimal";
-  }
-  rt.commitTx({ kind: "config_patch", hudMode: next });
-  rt.refreshHud(ctx);
-  const zh: Record<HudMode, string> = { minimal: "极简状态栏", full: "完整世界面板条", off: "隐藏" };
-  ctx.ui.notify(`HUD 模式：${zh[next]}`, "info");
 }
 
 export async function actionSetSettlementMode(
@@ -4840,7 +4820,6 @@ interface PortableWorldSaveV1 {
     bannedPhrases?: string[];
     cyoaChoices?: boolean;
     innerMonologue?: boolean;
-    hudMode?: HudMode;
     settlementMode?: SettlementMode;
     sidecarModel?: string;
     beat?: number;
@@ -4959,7 +4938,6 @@ export async function actionExportWorldSave(
       bannedPhrases: state.bannedPhrases,
       cyoaChoices: state.cyoaChoices,
       innerMonologue: state.innerMonologue,
-      hudMode: state.hudMode,
       settlementMode: state.settlementMode,
       sidecarModel: state.sidecarModel,
       beat: state.beat,
@@ -5443,10 +5421,6 @@ export async function actionImportWorldSave(
   }
   if (typeof snap.innerMonologue === "boolean") {
     cfgPatch.innerMonologue = snap.innerMonologue;
-    hasCfgPatch = true;
-  }
-  if (snap.hudMode === "minimal" || snap.hudMode === "full" || snap.hudMode === "off") {
-    cfgPatch.hudMode = snap.hudMode;
     hasCfgPatch = true;
   }
   if (snap.settlementMode === "off" || snap.settlementMode === "tool-assisted" || snap.settlementMode === "full-tools" || snap.settlementMode === "sidecar-light") {

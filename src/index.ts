@@ -86,7 +86,6 @@ import {
   actionReroll,
   actionRewriteLast,
   actionStyleControl,
-  actionSetHud,
   actionSidePrompt,
   actionSkipMontage,
   actionXRay,
@@ -238,8 +237,10 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
   let lastTurnWasOoc = false;
   let lastUserText = "";
   let lastAssistantText = "";
+  const SIDECAR_SEGMENT_INTERVAL = 10;
   let lastSidecarSettledTurn = -1;
   let lastAutoConsolidatedTurn = 0;
+  let pendingSegmentTurns: Array<{ turn: number; user: string; assistant: string }> = [];
   let activeSidecarAbort: AbortController | null = null;
   let depthAnchorMap = new Map<string, string>();
   let consecutiveMissedDeltaTurns = 0;
@@ -311,6 +312,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     lastAssistantText = "";
     lastSidecarSettledTurn = -1;
     lastAutoConsolidatedTurn = 0;
+    pendingSegmentTurns = [];
     consecutiveLeakRecoveries = 0;
     turnHistoryRecallScope = createTurnRecallScope();
     historyRecallCooldowns = [];
@@ -628,7 +630,6 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     skipTime: (ctx) => actionSkipMontage(runtime, ctx, ""),
     saveBookmark: (ctx) => actionBookmarkSave(runtime, ctx, ""),
     gotoBookmark: (ctx) => actionBookmarkGoto(runtime, ctx, ""),
-    cycleHud: (ctx) => actionSetHud(runtime, ctx, ""),
     exitRp: (ctx) => actionExitRp(runtime, ctx, true),
   });
 
@@ -1496,6 +1497,18 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
       propagateSecretsOnScene(state, commitTx, rumorRegistry);
     }
 
+    // Buffer recent IC turns for 10-turn segment-level settlement (LycheeMemory V2 batching)
+    if (!thisTurnOoc && lastAssistantText.trim()) {
+      pendingSegmentTurns.push({
+        turn: state.turn,
+        user: lastUserText.slice(0, 320),
+        assistant: lastAssistantText.slice(0, 720),
+      });
+      if (pendingSegmentTurns.length > SIDECAR_SEGMENT_INTERVAL) {
+        pendingSegmentTurns = pendingSegmentTurns.slice(-SIDECAR_SEGMENT_INTERVAL);
+      }
+    }
+
     // Automatic Episodic -> Semantic Scene Consolidation (zero LLM cost)
     if (!thisTurnOoc) {
       const branchMsgs: PiMessage[] = (ctx?.sessionManager?.getBranch?.() ?? []).flatMap((e) => (e.type === "message" && e.message ? [e.message] : []));
@@ -1510,12 +1523,13 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     renderRpHud(ctx, state, activeCard, lastXRay);
   });
 
-  // Optional zero-TTFT sidecar extractor (per-turn idempotency + strict OOC/turn-0 isolation!)
+  // Zero-TTFT 10-turn segment-batched sidecar extractor (LycheeMemory V2: ~90% fewer calls, zero per-turn churn!)
   const triggerSidecarOnce = async (ctx: PiExtensionContext) => {
     const isDriftCatchup = state.settlementMode === "tool-assisted" && Boolean(pendingDriftCatchupReason);
     if (!state.active || (state.settlementMode !== "sidecar-light" && !isDriftCatchup)) return;
     if (lastTurnWasOoc || state.turn <= 0) return;
     if (lastSidecarSettledTurn === state.turn) return;
+    if (state.settlementMode === "sidecar-light" && state.turn % SIDECAR_SEGMENT_INTERVAL !== 0) return;
     const settledTurn = state.turn;
     lastSidecarSettledTurn = settledTurn;
     const startEpoch = runtimeEpoch;
@@ -1524,6 +1538,12 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
     activeSidecarAbort = sidecarAbort;
     try {
       const sidecarRegistry = activeCard ? buildEntityRegistry({ card: activeCard, extraCastCards, state }) : undefined;
+      const segmentTranscript =
+        state.settlementMode === "sidecar-light" && pendingSegmentTurns.length > 0
+          ? pendingSegmentTurns
+              .map((seg) => `[T${seg.turn}] Player (${state.currentPersona.name}): ${seg.user}\nNarrative: ${seg.assistant}`)
+              .join("\n\n")
+          : undefined;
       const sidecarOpts = {
         pi,
         ctx: { ...ctx, signal: sidecarAbort.signal },
@@ -1534,10 +1554,14 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
         isStale: () => runtimeEpoch !== startEpoch || sidecarAbort.signal.aborted,
         lastUserText,
         lastAssistantText,
+        segmentTranscript,
         allowDriftCatchup: isDriftCatchup,
       };
       const committed = await runSidecarLightSettlement(sidecarOpts);
       if (runtimeEpoch !== startEpoch || sidecarAbort.signal.aborted) return;
+      if (state.settlementMode === "sidecar-light") {
+        pendingSegmentTurns = [];
+      }
       const sidecarStatus = (state as SessionRpState & { lastSidecarStatus?: unknown }).lastSidecarStatus;
       if (lastXRay && sidecarStatus !== undefined) {
         (lastXRay as ContextXRaySnapshot & { lastSidecarStatus?: unknown }).lastSidecarStatus = sidecarStatus;
@@ -1561,7 +1585,7 @@ export default function rpEngineExtension(pi: PiExtensionAPI): void {
   // Automatic zero-TTFT background memory consolidation (same-model isolated session, every 12 turns when memory grows)
   const maybeAutoConsolidateMemory = async (ctx: PiExtensionContext) => {
     if (!state.active || state.settlementMode === "off" || lastTurnWasOoc) return;
-    if (state.turn < 12 || state.turn - lastAutoConsolidatedTurn < 12) return;
+    if (state.turn < 20 || state.turn - lastAutoConsolidatedTurn < 20) return;
     let activeFacts = 0;
     for (const f of state.facts.values()) {
       if (f.validUntilTurn === null) activeFacts++;

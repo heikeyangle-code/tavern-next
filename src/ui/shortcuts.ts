@@ -62,7 +62,6 @@ export interface RpShortcutHandlers {
   skipTime?(ctx: PiExtensionContext): Promise<void>;
   saveBookmark?(ctx: PiExtensionContext): Promise<void>;
   gotoBookmark?(ctx: PiExtensionContext): Promise<void>;
-  cycleHud?(ctx: PiExtensionContext): Promise<void>;
   exitRp?(ctx: PiExtensionContext): Promise<void>;
 }
 

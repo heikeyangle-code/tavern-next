@@ -991,7 +991,6 @@ export interface EmbeddingConfig {
 }
 
 export type SettlementMode = "off" | "tool-assisted" | "full-tools" | "sidecar-light";
-export type HudMode = "minimal" | "full" | "off";
 export type PacingMode = "relaxed" | "balanced" | "dramatic";
 export type ResponseLengthMode = "concise" | "standard" | "novel";
 export type NarrativePovMode = "auto" | "second" | "third" | "first_char";
@@ -1021,7 +1020,6 @@ export type RpTxEntry =
   | { kind: "preset_set"; presetId: string | null }
   | {
       kind: "config_patch";
-      hudMode?: HudMode;
       settlementMode?: SettlementMode;
       pacingMode?: PacingMode;
       responseLength?: ResponseLengthMode;
@@ -1145,7 +1143,6 @@ export interface SessionRpState {
   activeCharacters: string[];
   presetId: string | null;
   rawPassthrough: boolean;
-  hudMode: HudMode;
   settlementMode: SettlementMode;
   pacingMode: PacingMode;
   responseLength: ResponseLengthMode;

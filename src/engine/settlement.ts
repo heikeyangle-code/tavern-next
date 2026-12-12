@@ -97,14 +97,16 @@ export async function runSidecarLightSettlement(options: {
   commitTx?: (tx: RpTxEntry) => void;
   lastUserText: string;
   lastAssistantText: string;
+  /** Optional multi-turn segment transcript (e.g. 10-turn LycheeMemory V2 batch) for segment-level settlement. */
+  segmentTranscript?: string;
   registry?: EntityRegistry;
   /** When true, permits drift-guard catch-up sync in `tool-assisted` mode when main model omitted `[[RP_DELTA]]`. */
   allowDriftCatchup?: boolean;
 }): Promise<number> {
-  const { pi, ctx, state, getState, isStale, commitTx, lastUserText, lastAssistantText, registry, allowDriftCatchup } = options;
+  const { pi, ctx, state, getState, isStale, commitTx, lastUserText, lastAssistantText, segmentTranscript, registry, allowDriftCatchup } = options;
   const modeAllowed = state.settlementMode === "sidecar-light" || (allowDriftCatchup === true && state.settlementMode === "tool-assisted");
   if (!state.active || !modeAllowed) return 0;
-  if (!lastAssistantText.trim()) return 0;
+  if (!lastAssistantText.trim() && !(segmentTranscript && segmentTranscript.trim())) return 0;
 
   const model = resolveSidecarModel(ctx, state.sidecarModel);
   if (!canCompleteWithRegistry(ctx, model)) return 0;
@@ -194,9 +196,12 @@ export async function runSidecarLightSettlement(options: {
     `Output ONLY strict JSON with optional fields:\n{${schemaFields.join(", ")}}\n` +
     promptRules.join("\n");
 
+  const sourceCorpus = segmentTranscript && segmentTranscript.trim()
+    ? segmentTranscript
+    : `${lastUserText}\n${lastAssistantText}`;
   const conflictCandidates = selectFactsForConflictCheck(
     state,
-    `${lastUserText}\n${lastAssistantText}`,
+    sourceCorpus,
     10,
     15,
     registry,
@@ -233,8 +238,9 @@ export async function runSidecarLightSettlement(options: {
       (activeFactsSummary ? `Active Facts (Recent + Entity-Matched):\n${activeFactsSummary}\n\n` : "") +
       (openHooksSummary ? `Open Foresights:\n${openHooksSummary}\n\n` : "") +
       (activeStoryletsSummary ? `Active Storylets:\n${activeStoryletsSummary}\n\n` : "") +
-      `Player (${state.currentPersona.name}): ${lastUserText.slice(0, 700)}\n` +
-      `Narrative: ${lastAssistantText.slice(0, 1800)}`;
+      (segmentTranscript && segmentTranscript.trim()
+        ? `Recent Story Segment (Batch Consolidation — extract ONLY durable state/facts/beliefs/factions/commitments that still hold at the end of this segment):\n${segmentTranscript.slice(0, 8000)}`
+        : `Player (${state.currentPersona.name}): ${lastUserText.slice(0, 700)}\nNarrative: ${lastAssistantText.slice(0, 1800)}`);
 
     const llmRes = await completeWithRegistryDetailed(ctx, model, {
       systemPrompt,

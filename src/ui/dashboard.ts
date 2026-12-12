@@ -81,7 +81,6 @@ export interface DashboardRuntime {
   setSettlementMode?(ctx: PiExtensionContext): Promise<void>;
   exportWorldSave?(ctx: PiExtensionContext): Promise<void>;
   importWorldSave?(ctx: PiExtensionContext): Promise<void>;
-  setHud?(ctx: PiExtensionContext): Promise<void>;
   pickPreset?(ctx: PiExtensionContext): Promise<void>;
   toggleRawPassthrough?(ctx: PiExtensionContext): Promise<void>;
 }
@@ -2436,7 +2435,6 @@ async function openXRayAndAuditSection(rt: DashboardRuntime, ctx: PiExtensionCon
 async function openRpgToolsSection(rt: DashboardRuntime, ctx: PiExtensionContext): Promise<"back" | "close"> {
   while (true) {
     const s = rt.getState();
-    const hudZh = s.hudMode === "off" ? "关" : s.hudMode === "full" ? "完整" : "精简";
     const settleZh = s.settlementMode === "sidecar-light" ? "自动双通行（推荐）" : s.settlementMode === "full-tools" ? "全工具直控" : s.settlementMode === "off" ? "纯文学关闭" : "单通行随行";
 
     const undoableCount = s.auditLog.filter((r) => Boolean(r.undoTx)).length;
@@ -2445,7 +2443,6 @@ async function openRpgToolsSection(rt: DashboardRuntime, ctx: PiExtensionContext
       "💾 导出世界存档快照",
       "📂 导入世界存档快照",
       `↩ 查看状态变更并撤销（可撤销 ${undoableCount} 条）`,
-      `🖥 状态栏显示（${hudZh}）`,
       `🎛 酒馆预设（${s.presetId ?? "未启用"}）`,
       `⚙️ 记账模式（${settleZh}）`,
       `🤖 后台复用模型（${s.sidecarModel || "自动跟随当前模型"}）`,
@@ -2473,8 +2470,6 @@ async function openRpgToolsSection(rt: DashboardRuntime, ctx: PiExtensionContext
       return "close";
     } else if (pick.startsWith("↩")) {
       await rt.undoLast(ctx, false);
-    } else if (pick.startsWith("🖥")) {
-      await rt.setHud?.(ctx);
     } else if (pick.startsWith("🎛 酒馆预设")) {
       await rt.pickPreset?.(ctx);
     } else if (pick.startsWith("⚙️")) {
@@ -2531,7 +2526,7 @@ async function openOverviewAndAudit(rt: DashboardRuntime, ctx: PiExtensionContex
     ? ` · 知识库 ${card.knowledgeIndex.chapters.length} 章/${card.knowledgeIndex.entities.length} 实体`
     : "";
   const lines = [
-    `◆ 卡型规格    ${card ? card.specOrigin.toUpperCase() : "RP"} · ${s.archetype}  │  节奏:${PACING_ZH[s.pacingMode]} · 结算:${s.settlementMode} · HUD:${s.hudMode}`,
+    `◆ 卡型规格    ${card ? card.specOrigin.toUpperCase() : "RP"} · ${s.archetype}  │  节奏:${PACING_ZH[s.pacingMode]} · 结算:${s.settlementMode}`,
     `◆ 双通行引擎  ${s.sidecarModel || "自动复用当前模型"}  │  动态预算: ${s.loreTokenBudget}t  │  张力: ${s.sceneTension ?? 3}/10`,
     `◆ 玩家马甲    ${s.currentPersona.name}${activeDisguise}${personaExtras ? `（${personaExtras}）` : ""}  │  同场共演: ${s.activeCharacters.length} 卡`,
     `◆ 场景进度    ${[s.era, s.worldTimeLabel, s.location, `T${s.turn}`].filter(Boolean).join(" · ")}`,

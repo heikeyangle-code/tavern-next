@@ -150,7 +150,6 @@ export function createInitialRpState(): SessionRpState {
     activeCharacters: [],
     presetId: null,
     rawPassthrough: false,
-    hudMode: "minimal",
     settlementMode: "sidecar-light",
     pacingMode: "balanced",
     responseLength: "standard",
@@ -280,7 +279,6 @@ export function applyRpTx(state: SessionRpState, tx: RpTxEntry): void {
       break;
 
     case "config_patch":
-      if (tx.hudMode !== undefined) state.hudMode = tx.hudMode;
       if (tx.settlementMode !== undefined) state.settlementMode = tx.settlementMode;
       if (tx.pacingMode !== undefined) state.pacingMode = tx.pacingMode;
       if (tx.responseLength !== undefined) state.responseLength = tx.responseLength;

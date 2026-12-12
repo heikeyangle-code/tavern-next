@@ -366,45 +366,41 @@ export function renderRpHud(
 ): void {
   if (!ctx?.ui || ctx.hasUI === false) return;
 
-  if (!state.active || state.hudMode === "off") {
+  if (!state.active) {
     clearRpHud(ctx);
     return;
   }
 
   ctx.ui.setStatus("rp", formatRpStatusLine(state, card, xray));
 
-  if (state.hudMode === "full") {
-    const rawLines = buildHudRawLines(state, card, xray);
+  const rawLines = buildHudRawLines(state, card, xray);
 
-    // Official Pi SDK: component factory in TUI mode (dynamic terminal width + theme styling),
-    // width-clamped string[] in RPC / mobile / test mode (JSON-RPC serializable, strictly <= 44 cols).
-    if (ctx.mode === "tui") {
-      ctx.ui.setWidget(
-        "rp-hud",
-        (_tui, theme) =>
-          createLinesComponent((width) =>
-            rawLines.map((line, idx) => {
-              const clamped = truncateDisplayLine(line, Math.max(24, width - 1));
-              if (idx === 0) return styleBold(theme, styleFg(theme, "accent", clamped));
-              if (idx === rawLines.length - 1) return styleDim(theme, clamped);
-              return clamped;
-            }),
-          ),
-        { placement: "aboveEditor" },
-      );
-    } else {
-      let mobileLines = rawLines;
-      if (rawLines.length > MAX_MOBILE_FULL_LINES) {
-        const footer = rawLines[rawLines.length - 1]!;
-        const keptBody = rawLines.slice(0, MAX_MOBILE_FULL_LINES - 2);
-        const hiddenCount = rawLines.length - keptBody.length - 1;
-        mobileLines = [...keptBody, `│ … 其余 ${hiddenCount} 项（点「世界面板」查看）`, footer];
-      }
-      const mobileClamped = mobileLines.map((l) => truncateDisplayLine(l, MOBILE_MAX_COLS));
-      ctx.ui.setWidget("rp-hud", mobileClamped, { placement: "aboveEditor" });
-    }
+  // Official Pi SDK: component factory in TUI mode (dynamic terminal width + theme styling),
+  // width-clamped string[] in RPC / mobile / test mode (JSON-RPC serializable, strictly <= 44 cols).
+  if (ctx.mode === "tui") {
+    ctx.ui.setWidget(
+      "rp-hud",
+      (_tui, theme) =>
+        createLinesComponent((width) =>
+          rawLines.map((line, idx) => {
+            const clamped = truncateDisplayLine(line, Math.max(24, width - 1));
+            if (idx === 0) return styleBold(theme, styleFg(theme, "accent", clamped));
+            if (idx === rawLines.length - 1) return styleDim(theme, clamped);
+            return clamped;
+          }),
+        ),
+      { placement: "aboveEditor" },
+    );
   } else {
-    ctx.ui.setWidget("rp-hud", undefined);
+    let mobileLines = rawLines;
+    if (rawLines.length > MAX_MOBILE_FULL_LINES) {
+      const footer = rawLines[rawLines.length - 1]!;
+      const keptBody = rawLines.slice(0, MAX_MOBILE_FULL_LINES - 2);
+      const hiddenCount = rawLines.length - keptBody.length - 1;
+      mobileLines = [...keptBody, `│ … 其余 ${hiddenCount} 项（点「世界面板」查看）`, footer];
+    }
+    const mobileClamped = mobileLines.map((l) => truncateDisplayLine(l, MOBILE_MAX_COLS));
+    ctx.ui.setWidget("rp-hud", mobileClamped, { placement: "aboveEditor" });
   }
 }
 

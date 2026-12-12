@@ -319,14 +319,25 @@ test("4. OOC turns never trigger sidecar-light settlement, and abort/agent_end r
     await h.emit("agent_end");
     assert.equal(h.getLlmCalls(), 0, "OOC turn MUST NOT invoke sidecar-light LLM");
 
-    // Turn 2: normal IC turn -> MUST invoke sidecar-light LLM!
+    // Turns 1..9: normal IC turns -> 0 extra LLM calls (LycheeMemory V2 10-turn segment batching!)
+    for (let t = 1; t <= 9; t++) {
+      await h.emit("before_agent_start", { prompt: `第${t}轮行动。`, systemPrompt: "" });
+      h.entries.push({ id: `u${t + 1}`, type: "message", message: { role: "user", content: `第${t}轮行动。` } });
+      h.entries.push({ id: `a${t + 1}`, type: "message", message: { role: "assistant", content: `第${t}轮剧情推进。` } });
+      await h.emit("turn_end", { message: { role: "assistant", content: `第${t}轮剧情推进。` } });
+      await h.emit("agent_settled");
+      await h.emit("agent_end");
+    }
+    assert.equal(h.getLlmCalls(), 0, "Turns 1..9 must incur 0 background LLM calls");
+
+    // Turn 10: triggers ONE batched segment settlement covering turns 1..10!
     await h.emit("before_agent_start", { prompt: "我推开茶馆后门走向铁匠铺。", systemPrompt: "" });
-    h.entries.push({ id: "u2", type: "message", message: { role: "user", content: "我推开茶馆后门走向铁匠铺。" } });
-    h.entries.push({ id: "a2", type: "message", message: { role: "assistant", content: "你来到热浪扑面的铁匠铺。" } });
+    h.entries.push({ id: "u11", type: "message", message: { role: "user", content: "我推开茶馆后门走向铁匠铺。" } });
+    h.entries.push({ id: "a11", type: "message", message: { role: "assistant", content: "你来到热浪扑面的铁匠铺。" } });
     await h.emit("turn_end", { message: { role: "assistant", content: "你来到热浪扑面的铁匠铺。" } });
     await h.emit("agent_settled");
     await h.emit("agent_end");
-    assert.equal(h.getLlmCalls(), 1, "Normal IC turn after OOC must resume sidecar-light settlement");
+    assert.equal(h.getLlmCalls(), 1, "Turn 10 must fire exactly 1 batched segment settlement");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -689,7 +700,6 @@ test("12. 7-Tab TUI Overlay renders strictly within terminal width & handles key
   state.turn = 4;
   state.location = "琉璃厂古董铺";
   state.sceneObjective = "辨认玉佩真伪";
-  state.hudMode = "full";
 
   let closedAction: OverlayAction | undefined;
   const ctrl = createRpOverlayController({
